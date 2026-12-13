@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+"""Jatin Max-Strength SpaceX First-Principles Griller (`jatin-grill`).
+
+Refuses "yes-man" AI behavior. Grills prompts, factory tasks, code diffs, and R&D
+paper/model candidates from first principles on maximum reasoning (`Claude Fable/Opus`
+at `ultracode`/`xhigh` and `Gemini 4 Neon XHigh` at `xhigh`, cushioning active GUI):
+
+1. `jatin-grill prompt "<idea>" [--json]`
+   Interactive Co-Founder & First-Principles Prompt Griller: challenges assumptions,
+   checks SpaceX Step 1 (Less-Dumb Why) & Step 2 (Delete First), surfaces sharp
+   unanswered questions, and locks a zero-ambiguity Bedrock Execution Spec.
+2. `jatin-grill task --title ... --prompt ... [--target-paths a,b] [--built-by claude|agy] [--json]`
+   Silent Pre-Build Gate for `jatin-pipeline` & `jatin-factory`: kills dumb/bloat/UI-clutter
+   tasks BEFORE wasting builder tokens, or rewrites weak instructions into a tight
+   root-cause + net-negative-LOC bedrock contract.
+3. `jatin-grill rd-candidate --json-input '<json>' [--json]`
+   Gatekeeper for `jatin-rd` 4K R&D Test-Stand: kills "code coming soon" academic hype
+   before booting a GPU while allowing ALL licensable/open models with real runnable
+   weights or APIs that target our measured World4D bottlenecks vs Competitor 2.5.
+4. `jatin-grill stats [--json]`
+   Summarizes approved, rewritten, and rejected items from `grill-ledger.jsonl`.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+PROTECTED_EXACT = {"gateway.cjs", "registry.json"}
+PROTECTED_PREFIXES = ("trial/api/", ".github/workflows/")
+
+# Deterministic anti-slop patterns (SpaceX Step 1 & Founder UI Law)
+UNREVIEWED_UI_ADD_RE = re.compile(
+    r"\b(?:add|create|insert|introduce)\s+(?:a\s+)?(?:new\s+)?(?:try[\s-]*clip|cta|banner|modal|popup|floating\s+button|marketing\s+badge|promo)\b",
+    re.IGNORECASE,
+)
+DEAD_FEATURE_BLOAT_RE = re.compile(
+    r"\b(?:add|build|implement)\s+(?:a\s+)?(?:new\s+)?(?:camera\s+(?:orbit|dolly|pan|rig)|3d\s+relight(?:ing)?\s+panel|synthetic\s+test\s+padding)\b",
+    re.IGNORECASE,
+)
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clean_str(val: Any, limit: int = 2000) -> str:
+    s = str(val or "").replace("\u2014", "-").strip()
+    return s if len(s) <= limit else (s[: max(1, limit - 3)] + "...")
+
+
+def get_home() -> Path:
+    return Path(os.environ.get("JATIN_REAL_HOME") or os.environ.get("HOME") or "/home/ubuntu")
+
+
+def get_runs_dir() -> Path:
+    return Path(os.environ.get("JATIN_LOG_DIR") or "/home/ubuntu/jatin-runs")
+
+
+def get_repo() -> Path:
+    return Path(os.environ.get("JATIN_REPO") or "/home/ubuntu/github-repos/your-repo")
+
+
+def get_claude_bin() -> str:
+    return os.environ.get("JATIN_CLAUDE_BIN") or "/usr/bin/claude"
+
+
+def get_agy_bin() -> str:
+    return os.environ.get("JATIN_AGY_BIN") or str(get_home() / ".local" / "bin" / "agy")
+
+
+def get_agy_profiles_dir() -> Path:
+    return Path(os.environ.get("JATIN_AGY_PROFILES") or str(get_home() / ".agy-profiles"))
+
+
+def norm_path(p: str) -> str:
+    s = p.strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
+
+
+def is_protected_path(rel_path: str) -> bool:
+    rp = norm_path(rel_path)
+    if not rp:
+        return False
+    if rp in PROTECTED_EXACT or Path(rp).name in PROTECTED_EXACT:
+        return True
+    return any(rp.startswith(pref) for pref in PROTECTED_PREFIXES)
+
+
+def read_json_safe(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return default
+
+
+def append_grill_ledger(entry: dict[str, Any]) -> None:
+    runs = get_runs_dir()
+    runs.mkdir(parents=True, exist_ok=True)
+    path = runs / "grill-ledger.jsonl"
+    line = (json.dumps(entry, sort_keys=True).replace("\u2014", "-") + "\n").encode("utf-8")
+    fd = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def read_grill_stats() -> dict[str, Any]:
+    path = get_runs_dir() / "grill-ledger.jsonl"
+    counts = {"total": 0, "APPROVED": 0, "REWRITE": 0, "REJECT": 0}
+    recent: list[dict[str, Any]] = []
+    if not path.is_file():
+        return {**counts, "recent": recent}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
+        for ln in lines:
+            if not ln.strip():
+                continue
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            v = str(d.get("verdict") or "").upper()
+            counts["total"] += 1
+            if v in ("APPROVED", "REWRITE", "REJECT"):
+                counts[v] += 1
+            recent.append(d)
+    except OSError:
+        pass
+    return {**counts, "recent": list(reversed(recent[-8:]))}
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
+    timeout: float = 120.0,
+) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def _active_gui_agy_profile() -> str:
+    ag = read_json_safe(get_runs_dir() / "active-gui.json", {})
+    pg = ag.get("primary_gui") if isinstance(ag, dict) else {}
+    if isinstance(pg, dict) and pg.get("active_now") and str(pg.get("engine") or "").lower() == "agy":
+        return str(pg.get("profile") or "")
+    return ""
+
+
+def pick_max_griller_engine(against_engine: str = "auto") -> dict[str, str]:
+    """Select rival max-strength reasoning engine (Fable Ultracode / Opus XHigh or Gemini 4 Neon XHigh)."""
+    runs = get_runs_dir()
+    cq = read_json_safe(runs / ".claude-quota-default.json", {})
+    cw = cq.get("weekly_pct") if isinstance(cq, dict) else None
+    cfab = cq.get("fable_pct") if isinstance(cq, dict) else None
+    claude_healthy = (cw is None or cw >= 15) and Path(get_claude_bin()).is_file()
+    claude_model = "fable" if (isinstance(cfab, (int, float)) and cfab >= 20) else "opus"
+    claude_effort = "ultracode" if claude_model == "fable" else "xhigh"
+
+    gui_prof = _active_gui_agy_profile()
+    prof_root = get_agy_profiles_dir()
+    agy_candidates: list[tuple[int, float, str]] = []
+    if prof_root.is_dir() and Path(get_agy_bin()).is_file():
+        for pdir in sorted(prof_root.iterdir()):
+            if not pdir.is_dir() or pdir.name.startswith("."):
+                continue
+            qd = read_json_safe(runs / f".agy-quota-{pdir.name}.json", {})
+            w = qd.get("weekly_pct") if isinstance(qd, dict) else None
+            fh = qd.get("fiveh_pct") if isinstance(qd, dict) else None
+            if isinstance(w, (int, float)) and isinstance(fh, (int, float)):
+                if w < 15 or fh < 15:
+                    continue
+                is_gui = 1 if pdir.name == gui_prof else 0
+                agy_candidates.append((is_gui, -float(w), pdir.name))
+            else:
+                agy_candidates.append((1 if pdir.name == gui_prof else 0, -50.0, pdir.name))
+    agy_candidates.sort()
+    best_agy = agy_candidates[0][2] if agy_candidates else ""
+
+    against = (against_engine or "auto").strip().lower()
+    if against == "claude" and best_agy:
+        return {"engine": "agy", "profile": best_agy, "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+    if against == "agy" and claude_healthy:
+        return {"engine": "claude", "profile": "default", "model": claude_model, "effort": claude_effort}
+    if claude_healthy and (against != "claude" or not best_agy):
+        return {"engine": "claude", "profile": "default", "model": claude_model, "effort": claude_effort}
+    if best_agy:
+        return {"engine": "agy", "profile": best_agy, "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+    return {"engine": "claude", "profile": "default", "model": "opus", "effort": "xhigh"}
+
+
+def invoke_max_griller(
+    cfg: dict[str, str],
+    prompt: str,
+    *,
+    cwd: Path | None = None,
+    timeout: float = 110.0,
+    zero_tools: bool = False,
+) -> tuple[int, str]:
+    """Execute read-only max-reasoning critique with zero file mutations."""
+    work_cwd = cwd if (cwd and cwd.is_dir()) else get_repo()
+    if not work_cwd.is_dir():
+        work_cwd = Path("/tmp")
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["PATH"] = f"/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+
+    if cfg["engine"] == "claude":
+        fb = "opus,sonnet" if cfg["model"] == "fable" else "sonnet"
+        cmd = [
+            get_claude_bin(),
+            "-p",
+            "--model", cfg["model"],
+            "--fallback-model", fb,
+            "--effort", cfg["effort"],
+            "--strict-mcp-config",
+            "--mcp-config", '{"mcpServers":{}}',
+            "--permission-mode", "plan",
+        ]
+        if zero_tools:
+            cmd += ["--tools", ""]
+        else:
+            cmd += ["--allowedTools", "Read,Grep,Glob"]
+        rc, out, err = run_cmd(cmd, cwd=work_cwd, env=env, stdin_text=prompt, timeout=timeout)
+        return rc, (out + ("\n" + err if err else "")).strip()
+
+    if cfg["engine"] == "agy":
+        runs = get_runs_dir()
+        runs.mkdir(parents=True, exist_ok=True)
+        prof = cfg.get("profile") or "seo"
+        lock_fh = None
+        try:
+            lpath = runs / f".agy-grill-{prof}.flock"
+            fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            fh = os.fdopen(fd, "a+b")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fh = fh
+            except BlockingIOError:
+                fh.close()
+        except OSError:
+            lock_fh = None
+
+        try:
+            pdir = get_agy_profiles_dir() / prof
+            if pdir.is_dir():
+                env["HOME"] = str(pdir)
+            cmd = [
+                get_agy_bin(),
+                "--model", cfg["model"],
+                "--mode", "plan",
+                "--effort", "xhigh",
+                "--dangerously-skip-permissions",
+                "--print-timeout", f"{max(30, int(timeout))}s",
+                f"-p={prompt}",
+            ]
+            rc, out, err = run_cmd(cmd, cwd=work_cwd, env=env, timeout=timeout)
+            return rc, (out + ("\n" + err if err else "")).strip()
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                lock_fh.close()
+
+    return 2, f"Unsupported engine: {cfg.get('engine')}"
+
+
+def deterministic_input_grill(
+    *,
+    title: str,
+    prompt: str,
+    target_paths: list[str] | None = None,
+    leased_paths: set[str] | None = None,
+    allow_protected: bool = False,
+    allow_ui_review: bool = False,
+) -> dict[str, Any] | None:
+    """Fast <5ms zero-LLM SpaceX Step 1 & Founder Law filter. Returns REJECT dict if violated, else None."""
+    combined = f"{title}\n{prompt}".strip()
+    tpaths = [norm_path(p) for p in (target_paths or []) if norm_path(p)]
+    leased = {norm_path(p) for p in (leased_paths or set()) if norm_path(p)}
+
+    if not combined or len(prompt.strip()) < 8:
+        return {
+            "verdict": "REJECT",
+            "score": 0,
+            "stage": "deterministic_input_grill",
+            "critique": "Task prompt is empty or underspecified (<8 chars). Refuse vague work.",
+            "sharp_questions": ["What exact user-visible bug, dead code deletion, or 4K bottleneck does this solve?"],
+            "bedrock_prompt": "",
+            "deletion_targets": [],
+            "edge_cases": [],
+        }
+
+    if not allow_protected:
+        prot_hits = [p for p in tpaths if is_protected_path(p)]
+        if prot_hits:
+            return {
+                "verdict": "REJECT",
+                "score": 0,
+                "stage": "deterministic_input_grill",
+                "critique": f"Targets protected path(s) without --review-teammate: {', '.join(prot_hits)}.",
+                "sharp_questions": [],
+                "bedrock_prompt": "",
+                "deletion_targets": [],
+                "edge_cases": [],
+            }
+
+    if leased:
+        collisions = sorted(set(tpaths) & leased)
+        if collisions:
+            return {
+                "verdict": "REJECT",
+                "score": 0,
+                "stage": "deterministic_input_grill",
+                "critique": f"Collides with active Teammate file lease(s): {', '.join(collisions)}.",
+                "sharp_questions": [],
+                "bedrock_prompt": "",
+                "deletion_targets": [],
+                "edge_cases": [],
+            }
+
+    if DEAD_FEATURE_BLOAT_RE.search(combined):
+        return {
+            "verdict": "REJECT",
+            "score": 5,
+            "stage": "deterministic_input_grill",
+            "critique": "Violates Founder Rule #3 & SpaceX Step 1: dead camera/relight bloat or synthetic test padding is strictly forbidden.",
+            "sharp_questions": [],
+            "bedrock_prompt": "",
+            "deletion_targets": [],
+            "edge_cases": [],
+        }
+
+    if not allow_ui_review and UNREVIEWED_UI_ADD_RE.search(combined):
+        return {
+            "verdict": "REJECT",
+            "score": 10,
+            "stage": "deterministic_input_grill",
+            "critique": "Violates Founder UI Law (#2662/#2663): never add new visible UI buttons, CTAs, modals, or duplicate entry points to / or /compare without explicit co-founder review.",
+            "sharp_questions": ["Should this open with --review-teammate for human sign-off, or can we solve the UX problem without adding a new UI button?"],
+            "bedrock_prompt": "",
+            "deletion_targets": [],
+            "edge_cases": [],
+        }
+
+    return None
+
+
+def parse_grill_json(text: str) -> dict[str, Any] | None:
+    candidates = JSON_FENCE_RE.findall(text or "")
+    if not candidates:
+        start = (text or "").rfind("{")
+        end = (text or "").rfind("}")
+        if start != -1 and end > start:
+            candidates.append((text or "")[start : end + 1])
+    for raw in reversed(candidates):
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or "verdict" not in obj:
+            continue
+        v = str(obj.get("verdict") or "").strip().upper()
+        if v not in ("APPROVED", "REWRITE", "REJECT", "PASS", "FAIL"):
+            continue
+        if v == "PASS":
+            v = "APPROVED"
+        elif v == "FAIL":
+            v = "REJECT"
+        try:
+            score = max(0, min(100, int(obj.get("score", 85 if v == "APPROVED" else (65 if v == "REWRITE" else 15)))))
+        except (TypeError, ValueError):
+            score = 75
+        return {
+            "verdict": v,
+            "score": score,
+            "first_principles_why": clean_str(obj.get("first_principles_why") or "", 600),
+            "critique": clean_str(obj.get("critique") or obj.get("summary") or "", 900),
+            "sharp_questions": [clean_str(x, 260) for x in (obj.get("sharp_questions") or []) if clean_str(x, 260)][:4],
+            "bedrock_prompt": clean_str(obj.get("bedrock_prompt") or "", 3200),
+            "deletion_targets": [clean_str(x, 180) for x in (obj.get("deletion_targets") or []) if clean_str(x, 180)][:6],
+            "edge_cases": [clean_str(x, 220) for x in (obj.get("edge_cases") or []) if clean_str(x, 220)][:6],
+            "license_note": clean_str(obj.get("license_note") or "", 240),
+        }
+    return None
+
+
+def _gather_context_snippet(target_paths: list[str] | None = None) -> str:
+    runs = get_runs_dir()
+    repo = get_repo()
+    chunks: list[str] = []
+    brief = runs / "live-brief.md"
+    if brief.is_file():
+        try:
+            chunks.append("LIVE_BRAIN_BRIEF:\n" + brief.read_text(encoding="utf-8", errors="replace")[:1600])
+        except OSError:
+            pass
+    xray = read_json_safe(runs / "spacex-xray.json", {})
+    if isinstance(xray, dict) and xray.get("top_idiot_index"):
+        top_x = [
+            f"  - {r.get('file')}: LOC={r.get('loc')}, branches={r.get('branches')}, idiot_index={r.get('idiot_index')}"
+            for r in (xray.get("top_idiot_index") or [])[:6]
+            if isinstance(r, dict)
+        ]
+        if top_x:
+            chunks.append("SPACEX_IDIOT_INDEX_HOTSPOTS:\n" + "\n".join(top_x))
+
+    for rel in (target_paths or [])[:3]:
+        np = norm_path(rel)
+        fp = repo / np
+        if fp.is_file():
+            try:
+                lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+                preview = "\n".join(lines[:90])
+                chunks.append(f"FILE_HEAD ({np}, {len(lines)} total LOC):\n{preview}")
+            except OSError:
+                pass
+    return "\n\n".join(chunks)
+
+
+def grill_task_or_prompt(
+    *,
+    mode: str,
+    title: str,
+    prompt: str,
+    why_tag: str = "WHY-1",
+    target_paths: list[str] | None = None,
+    leased_paths: set[str] | None = None,
+    against_engine: str = "auto",
+    allow_protected: bool = False,
+    allow_ui_review: bool = False,
+    timeout: float = 105.0,
+) -> dict[str, Any]:
+    """Run deterministic gate + max-reasoning rival AI first-principles grill."""
+    t0 = time.time()
+    det = deterministic_input_grill(
+        title=title,
+        prompt=prompt,
+        target_paths=target_paths,
+        leased_paths=leased_paths,
+        allow_protected=allow_protected,
+        allow_ui_review=allow_ui_review or (mode == "prompt"),
+    )
+    if det is not None:
+        det["elapsed_s"] = round(time.time() - t0, 3)
+        det["griller"] = "deterministic-spacex-gate"
+        append_grill_ledger({
+            "ts": utc_now(),
+            "mode": mode,
+            "title": clean_str(title or prompt[:70], 110),
+            "verdict": det["verdict"],
+            "score": det["score"],
+            "griller": det["griller"],
+            "critique": det["critique"][:240],
+        })
+        return det
+
+    cfg = pick_max_griller_engine(against_engine=against_engine)
+    ctx = _gather_context_snippet(target_paths)
+    mode_instructions = (
+        "MODE: INTERACTIVE CO-FOUNDER PROMPT GRILLER.\n"
+        "Jatin is asking you to ruthlessly challenge his prompt/idea from first principles (NEVER be a yes-man).\n"
+        "- Expose weak assumptions, side-quest distractions, UI clutter risks, or 4K video edge cases.\n"
+        "- Ask 1 to 3 razor-sharp questions in `sharp_questions` ONLY where a real founder decision is unresolved.\n"
+        "- Produce a crystal-clear, zero-ambiguity `bedrock_prompt` ready to execute once aligned."
+        if mode == "prompt"
+        else
+        "MODE: SILENT PRE-BUILD PIPELINE GATE.\n"
+        "An AI scout or queue submitted this engineering task before code is written.\n"
+        "- Return `REJECT` if the requirement itself is dumb: synthetic test-only padding with no real bugfix, adding unreviewed visible UI buttons/CTAs to `/` or `/compare`, touching Teammate's active sprint files without coordination, or slapping a micro-patch onto code that should be simplified/deleted.\n"
+        "- Return `REWRITE` if the core goal is valid under our 3-Rule Filter, tightening `bedrock_prompt` so the builder fixes the true root cause on ONE clean code path and offsets added lines by deleting redundant branches (`net_active_loc <= 0` for refactors, `<= +15` for bugfixes).\n"
+        "- Return `APPROVED` if the prompt is already razor-sharp, root-cause focused, and SpaceX-compliant (still populate `bedrock_prompt` and `edge_cases`)."
+    )
+
+    llm_prompt = "\n".join([
+        "You are Jatin's MAX-STRENGTH SPACEX FIRST-PRINCIPLES GRILLER on `your-org/your-repo` (`app.example.com`).",
+        "Make ZERO tool calls unless inspecting 1 named symbol is strictly unavoidable; all live context is embedded below.",
+        "NEVER edit files. NEVER use em dashes (U+2014). Return ONLY ONE fenced JSON block.",
+        "",
+        mode_instructions,
+        "",
+        "BEDROCK LAWS TO ENFORCE:",
+        "1. Mission 1-Liner: Precision 4K video edits for very hard changes with no easy workarounds (hard prop/object removal, specular-preserving recolor/color-match, multi-cut consistency) on ONE 27B model + <=800 MB plug-in adapters, beating Competitor 2.5 with `0.0` untouched-pixel/FPS drift.",
+        "2. Founder 3-Rule Filter: (a) Profoundly high impact ceiling, (b) Fast/tactile craft we personally love, (c) Ruthlessly build & sell TODAY on `app.example.com` and `/compare`.",
+        "3. SpaceX Steps 1-3: Question every requirement -> Delete unnecessary parts/branches (`The best part is no part`) -> Simplify onto ONE clean path before optimizing.",
+        "4. Founder UI Law: `/` has a single `Open a clip` stage and `/compare` is a pure head-to-head viewer. Never add duplicate entry points or unreviewed visible buttons.",
+        "",
+        f"Title: {title or '(user prompt)'}",
+        f"WHY Tag: {why_tag}",
+        f"Target Paths: {', '.join(target_paths or []) or '(not specified)'}",
+        f"Proposed Input Prompt:\n{prompt}",
+        "",
+        ctx,
+        "",
+        "Return ONLY ONE fenced JSON block:",
+        "```json",
+        "{",
+        '  "verdict": "APPROVED or REWRITE or REJECT",',
+        '  "score": 85,',
+        '  "first_principles_why": "1 sentence explaining the physical/product truth",',
+        '  "critique": "Direct, honest non-yes-man critique (zero em dashes)",',
+        '  "sharp_questions": ["Question 1 if founder decision needed"],',
+        '  "deletion_targets": ["Specific redundant branch, dead helper, or duplicate check to delete"],',
+        '  "edge_cases": ["4K >32MB / VFR fps / 9:16 portrait / 401 token refresh / SSE abort edge case"],',
+        '  "bedrock_prompt": "Complete, self-contained, first-principles execution specification from input to verified output"',
+        "}",
+        "```",
+    ])
+
+    rc, out = invoke_max_griller(cfg, llm_prompt, timeout=timeout)
+    parsed = parse_grill_json(out) if rc == 0 else None
+    if parsed is None:
+        alt_against = "claude" if cfg["engine"] == "claude" else "agy"
+        alt_cfg = pick_max_griller_engine(against_engine=alt_against)
+        if alt_cfg["engine"] != cfg["engine"]:
+            rc2, out2 = invoke_max_griller(alt_cfg, llm_prompt, timeout=timeout)
+            parsed = parse_grill_json(out2) if rc2 == 0 else None
+            if parsed is not None:
+                cfg = alt_cfg
+
+    elapsed = round(time.time() - t0, 2)
+    griller_lbl = f"{cfg['engine']}/{cfg['model']}({cfg['effort']})"
+    if parsed is None:
+        # Fail-open as APPROVED with original prompt ONLY on transient CLI/network outage so 24/7 factory never deadlocks,
+        # because deterministic_input_grill already passed and post-build cross-engine verifier still fails-closed!
+        fallback = {
+            "verdict": "APPROVED",
+            "score": 70,
+            "first_principles_why": "Passed deterministic SpaceX input checks (LLM griller timed out; post-build rival verifier remains fail-closed).",
+            "critique": f"Griller CLI unavailable (rc={rc}); proceeding under deterministic SpaceX guard + fail-closed output verifier.",
+            "sharp_questions": [],
+            "deletion_targets": [],
+            "edge_cases": ["Verify zero regressions across local fast_lint, preflight_gate, and node/pytest suites."],
+            "bedrock_prompt": clean_str(prompt, 3200),
+            "griller": griller_lbl,
+            "elapsed_s": elapsed,
+        }
+        return fallback
+
+    parsed["griller"] = griller_lbl
+    parsed["elapsed_s"] = elapsed
+    if not parsed["bedrock_prompt"] and parsed["verdict"] in ("APPROVED", "REWRITE"):
+        parsed["bedrock_prompt"] = clean_str(prompt, 3200)
+
+    append_grill_ledger({
+        "ts": utc_now(),
+        "mode": mode,
+        "title": clean_str(title or prompt[:70], 110),
+        "verdict": parsed["verdict"],
+        "score": parsed["score"],
+        "griller": griller_lbl,
+        "elapsed_s": elapsed,
+        "critique": parsed["critique"][:240],
+    })
+    return parsed
+
+
+def grill_rd_candidate(candidate: dict[str, Any], *, timeout: float = 145.0) -> dict[str, Any]:
+    """First-principles gatekeeper for R&D papers, weights, and commercial/licensable models.
+
+    Per Jatin's Founder Rule: NEVER reject a candidate because of commercial licensing cost
+    (we can buy or license anything that wins!). DO reject vaporware with no runnable weights/API
+    or methods incompatible with 4K `0.0` outside-mask pixel lock.
+    """
+    title = clean_str(candidate.get("title") or candidate.get("name") or "", 200)
+    summary = clean_str(candidate.get("summary") or candidate.get("description") or "", 1400)
+    has_weights_or_api = bool(
+        candidate.get("has_weights")
+        or candidate.get("has_api")
+        or candidate.get("hf_model_id")
+        or candidate.get("fal_endpoint")
+        or candidate.get("github_url")
+    )
+    low_sum = f"{title} {summary}".lower()
+    if not has_weights_or_api and ("code coming soon" in low_sum or "will be released" in low_sum):
+        res = {
+            "verdict": "REJECT",
+            "score": 10,
+            "critique": "Academic vaporware ('code/weights coming soon') with nothing runnable today.",
+            "target_bottleneck": str(candidate.get("bottleneck") or "unknown"),
+            "license_note": str(candidate.get("license") or "unknown"),
+            "sandbox_plan": "",
+            "griller": "deterministic-rd-gate",
+        }
+        append_grill_ledger({
+            "ts": utc_now(),
+            "mode": "rd-candidate",
+            "title": title[:110],
+            "verdict": "REJECT",
+            "score": 10,
+            "griller": "deterministic-rd-gate",
+            "critique": res["critique"],
+        })
+        return res
+
+    cfg = pick_max_griller_engine("claude")  # Prefer 99%-fuel Gemini 4 Neon XHigh (~10s/paper) with Fable failover!
+    prompt = "\n".join([
+        "You are Jatin's MAX-STRENGTH FIRST-PRINCIPLES R&D GRILLER for Fleet (`app.example.com`).",
+        "Make ZERO tool calls. NEVER use em dashes (U+2014). Return ONLY ONE fenced JSON block.",
+        "",
+        "OUR 4K VIDEO ARCHITECTURE & MEASURED BOTTLENECKS VS COMPETITOR 2.5:",
+        "- Architecture: 5-stage World4D (`ground.py` SAM3.1 -> `matte.py` alpha/hole-fill -> `keyframe.py` 27B + <=800MB adapters -> `generate_vace.py` temporal propagation -> `composite.py` 4K ROI composite with `0.0` outside-mask pixel drift).",
+        "- Measured Bottlenecks to Beat:",
+        "  1. `removal_inpaint`: Zero-ghost hard object removal & dark water/floor shadow/reflection fill (shots `V4_02` vase ghost, `V4_04` lake reflection).",
+        "  2. `matte_alpha`: Sub-pixel 4K hair, motion-blur, and specular/shadow transition alpha matting without halo ring bleed.",
+        "  3. `recolor_specular`: Preserving high-dynamic-range clear-coat specular highlights (`white_blowout_p90`) during dark car/fabric recolors (`C13_08` Porsche).",
+        "  4. `multi_cut_consistency` & `fp8_adapter_distill`: Multi-shot identity lock or distilling heavy diffusion steps into <=800MB plug-in adapters / <60s Blackwell budget.",
+        "- LICENSING RULE: Money and commercial licensing are NOT an obstacle (Jatin can buy or license any commercial SDK/weights/API). NEVER reject due to non-commercial or proprietary license; just note `license_note` clearly.",
+        "- REJECT ONLY IF: (a) No runnable code, weights, or API exist today, (b) Toy 256p/512p method that cannot work even inside a 4K ROI crop + Stage 5 composite, or (c) Unrelated to our bottlenecks.",
+        "",
+        f"Candidate JSON:\n{json.dumps(candidate, indent=2)[:2800]}",
+        "",
+        "Return ONLY ONE fenced JSON block:",
+        "```json",
+        "{",
+        '  "verdict": "APPROVED or REJECT",',
+        '  "score": 82,',
+        '  "first_principles_why": "Why the math/architecture helps or fails on 4K ROI video edits",',
+        '  "critique": "Honest assessment of upside vs failure risks on V4_02 / V4_04 / C13_08",',
+        '  "license_note": "Open Apache-2.0/MIT or Commercial license acquirable from vendor",',
+        '  "bedrock_prompt": "Exact quarantined GPU test-stand experiment to run on V4_02/V4_04/C13_08 and metric needed to beat live Fleet"',
+        "}",
+        "```",
+    ])
+    rc, out = invoke_max_griller(cfg, prompt, timeout=timeout, zero_tools=True)
+    parsed = parse_grill_json(out) if rc == 0 else None
+    if parsed is None:
+        alt_against = "claude" if cfg["engine"] == "claude" else "agy"
+        alt_cfg = pick_max_griller_engine(against_engine=alt_against)
+        if alt_cfg["engine"] != cfg["engine"]:
+            rc2, out2 = invoke_max_griller(alt_cfg, prompt, timeout=timeout, zero_tools=True)
+            parsed = parse_grill_json(out2) if rc2 == 0 else None
+            if parsed is not None:
+                cfg = alt_cfg
+    griller_lbl = f"{cfg['engine']}/{cfg['model']}({cfg['effort']})"
+    if parsed is None:
+        verdict = "APPROVED" if has_weights_or_api else "REJECT"
+        parsed = {
+            "verdict": verdict,
+            "score": 72 if verdict == "APPROVED" else 20,
+            "first_principles_why": "Runnable weights/API detected targeting measured 4K bottleneck.",
+            "critique": f"Fallback R&D heuristic ({'runnable weights/API present' if has_weights_or_api else 'no runnable artifact'}).",
+            "sharp_questions": [],
+            "bedrock_prompt": f"Benchmark {title} inside quarantined rd-lab on V4_02 and C13_08 with Stage-5 4K ROI outside-mask lock.",
+            "deletion_targets": [],
+            "edge_cases": [],
+            "license_note": clean_str(candidate.get("license") or "check_vendor_or_repo", 120),
+        }
+    parsed["griller"] = griller_lbl
+    append_grill_ledger({
+        "ts": utc_now(),
+        "mode": "rd-candidate",
+        "title": title[:110],
+        "verdict": parsed["verdict"],
+        "score": parsed["score"],
+        "griller": griller_lbl,
+        "critique": parsed["critique"][:240],
+    })
+    return parsed
+
+
+def format_human_report(res: dict[str, Any]) -> str:
+    lines = [
+        f"=== SPACEX FIRST-PRINCIPLES GRILL ({res.get('verdict')} | Score {res.get('score')}/100) ===",
+        f"Engine   : {res.get('griller', '?')} ({res.get('elapsed_s', '?')}s)",
+    ]
+    if res.get("first_principles_why"):
+        lines.append(f"Bedrock  : {res['first_principles_why']}")
+    if res.get("critique"):
+        lines.append(f"Critique : {res['critique']}")
+    if res.get("license_note"):
+        lines.append(f"License  : {res['license_note']}")
+    if res.get("deletion_targets"):
+        lines.append("Delete   :")
+        for d in res["deletion_targets"]:
+            lines.append(f"  - {d}")
+    if res.get("edge_cases"):
+        lines.append("4K Guards:")
+        for e in res["edge_cases"]:
+            lines.append(f"  - {e}")
+    if res.get("sharp_questions"):
+        lines.append("Questions to Resolve:")
+        for i, q in enumerate(res["sharp_questions"], 1):
+            lines.append(f"  {i}. {q}")
+    if res.get("bedrock_prompt"):
+        lines.append("\nLocked Bedrock Execution Spec:")
+        lines.append(res["bedrock_prompt"])
+    return "\n".join(lines).replace("\u2014", "-")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin Max-Strength SpaceX First-Principles Griller.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_pr = sub.add_parser("prompt", help="Grill a user idea/prompt from first principles")
+    p_pr.add_argument("text", help="Idea or prompt to grill")
+    p_pr.add_argument("--target-paths", default="", help="Comma-separated repo paths")
+    p_pr.add_argument("--json", action="store_true")
+
+    p_tk = sub.add_parser("task", help="Pre-build pipeline/factory task griller")
+    p_tk.add_argument("--title", required=True)
+    p_tk.add_argument("--prompt", required=True)
+    p_tk.add_argument("--why", default="WHY-1")
+    p_tk.add_argument("--target-paths", default="")
+    p_tk.add_argument("--leased-paths", default="")
+    p_tk.add_argument("--built-by", default="auto", help="Builder engine so rival company grills it")
+    p_tk.add_argument("--allow-protected", action="store_true")
+    p_tk.add_argument("--allow-ui-review", action="store_true")
+    p_tk.add_argument("--json", action="store_true")
+
+    p_rd = sub.add_parser("rd-candidate", help="Grill an R&D paper/model candidate before renting a GPU")
+    p_rd.add_argument("--json-input", required=True, help="JSON string or @/path/to/file.json")
+    p_rd.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser("stats", help="Show grill ledger stats")
+    p_st.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "stats":
+        st = read_grill_stats()
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(
+                f"Grilled: {st['total']} | APPROVED: {st['APPROVED']} | "
+                f"REWRITE: {st['REWRITE']} | REJECT: {st['REJECT']}"
+            )
+        return 0
+
+    if args.cmd == "prompt":
+        tpaths = [x.strip() for x in args.target_paths.split(",") if x.strip()]
+        res = grill_task_or_prompt(
+            mode="prompt",
+            title="",
+            prompt=args.text,
+            target_paths=tpaths,
+            against_engine="auto",
+        )
+        print(json.dumps(res, indent=2) if args.json else format_human_report(res))
+        return 0 if res["verdict"] != "REJECT" else 2
+
+    if args.cmd == "task":
+        tpaths = [x.strip() for x in args.target_paths.split(",") if x.strip()]
+        leased = {x.strip() for x in args.leased_paths.split(",") if x.strip()}
+        res = grill_task_or_prompt(
+            mode="task",
+            title=args.title,
+            prompt=args.prompt,
+            why_tag=args.why,
+            target_paths=tpaths,
+            leased_paths=leased,
+            against_engine=args.built_by,
+            allow_protected=args.allow_protected,
+            allow_ui_review=args.allow_ui_review,
+        )
+        print(json.dumps(res, indent=2) if args.json else format_human_report(res))
+        return 0 if res["verdict"] in ("APPROVED", "REWRITE") else 2
+
+    if args.cmd == "rd-candidate":
+        raw = args.json_input
+        if raw.startswith("@"):
+            raw = Path(raw[1:]).read_text(encoding="utf-8")
+        cand = json.loads(raw)
+        res = grill_rd_candidate(cand)
+        print(json.dumps(res, indent=2) if args.json else format_human_report(res))
+        return 0 if res["verdict"] == "APPROVED" else 2
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

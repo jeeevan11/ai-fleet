@@ -1,0 +1,771 @@
+#!/usr/bin/env python3
+"""Direct Walkie-Talkie for Jatin's own AI agents (Antigravity, Claude Code, agy CLI)
+plus 1-line shortcut to Teammate's Private Agent Bridge (fleet-agent-bus).
+
+Zero daemon, zero bloat: atomic flock-protected JSONL board at
+/home/ubuntu/jatin-runs/walkie-talkie.jsonl (overridable via JATIN_TALK_BOARD).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import fcntl
+import http.client
+import json
+import math
+import os
+import pwd
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import BinaryIO, Callable
+
+MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024
+MAX_ENV_FILE_BYTES = 65536
+MAX_HTTP_RESPONSE_BYTES = 65536
+MAX_HTTP_ERROR_BYTES = 4096
+DEFAULT_BUS_TIMEOUT = 15.0
+MAX_TIMEOUT_SECONDS = 300.0
+
+
+class UnsafePathError(OSError):
+    """Raised when a target path is a symlink, FIFO, socket, device, or directory."""
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(errors="replace")
+            except Exception:
+                pass
+
+
+def _sanitize_surrogates(text: str) -> str:
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
+def _safe_home() -> Path:
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home:
+        return Path(env_home)
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        return Path("/home/ubuntu")
+
+
+def get_board_file() -> Path:
+    override = os.environ.get("JATIN_TALK_BOARD", "").strip()
+    if override:
+        return Path(override)
+    return _safe_home() / "jatin-runs" / "walkie-talkie.jsonl"
+
+
+def get_lock_file(board_file: Path | None = None) -> Path:
+    override = os.environ.get("JATIN_TALK_LOCK", "").strip()
+    if override:
+        return Path(override)
+    bf = board_file if board_file is not None else get_board_file()
+    if bf.name == "walkie-talkie.jsonl":
+        return bf.parent / ".walkie-talkie.lock"
+    return bf.parent / f".{bf.name}.lock"
+
+
+def get_bus_env_path() -> Path:
+    override = os.environ.get("JATIN_BUS_ENV", "").strip()
+    if override:
+        return Path(override)
+    return _safe_home() / ".config" / "fleet-tokens" / "agent-bus.env"
+
+
+def get_bus_log_path() -> Path:
+    override = os.environ.get("JATIN_BUS_LOG", "").strip()
+    if override:
+        return Path(override)
+    return _safe_home() / ".claude" / "coordination" / "fleet" / "bus-events.jsonl"
+
+
+def get_bus_listener_path() -> Path | None:
+    if "JATIN_BUS_LISTENER" in os.environ:
+        raw = os.environ["JATIN_BUS_LISTENER"].strip()
+        if not raw or raw.lower() in ("none", "off", "0", "false"):
+            return None
+        return Path(raw)
+    # Do not invoke global listener when isolated via JATIN_BUS_ENV or JATIN_BUS_LOG.
+    if os.environ.get("JATIN_BUS_ENV", "").strip() or os.environ.get("JATIN_BUS_LOG", "").strip():
+        return None
+    default_listener = _safe_home() / ".claude" / "scripts" / "agent_bus_listener.py"
+    return default_listener if default_listener.is_file() else None
+
+
+def get_bus_timeout() -> float:
+    raw = os.environ.get("JATIN_BUS_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return min(val, MAX_TIMEOUT_SECONDS)
+        except ValueError:
+            pass
+    return DEFAULT_BUS_TIMEOUT
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _describe_non_regular_mode(mode: int) -> str:
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISDIR(mode):
+        return "directory"
+    if stat.S_ISFIFO(mode):
+        return "FIFO/named pipe"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        return "device file"
+    return "non-regular file"
+
+
+def _ensure_existing_is_regular(path: Path) -> bool:
+    """Return True if path exists as a regular file, False if missing.
+
+    Raises UnsafePathError if path is a symlink (including dangling), FIFO,
+    directory, socket, or device file.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        kind = _describe_non_regular_mode(st.st_mode)
+        raise UnsafePathError(f"refusing to use {kind}: {_sanitize_surrogates(str(path))}")
+    return True
+
+
+def _open_regular_fd(path: Path, flags: int, mode: int = 0o644) -> int:
+    """Open path strictly as a regular file without following symlinks or blocking on FIFOs."""
+    _ensure_existing_is_regular(path)
+    open_flags = flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, open_flags, mode)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+            raise UnsafePathError(
+                f"refusing to open non-regular path or symlink: {_sanitize_surrogates(str(path))}"
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            kind = _describe_non_regular_mode(st.st_mode)
+            raise UnsafePathError(f"refusing to use {kind}: {_sanitize_surrogates(str(path))}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _encode_jsonl_line(entry: dict) -> bytes:
+    raw = json.dumps(entry, ensure_ascii=False)
+    raw = _sanitize_surrogates(raw)
+    # Escape Unicode line/paragraph separators so external line readers never split JSONL records.
+    raw = raw.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    return (raw + "\n").encode("utf-8")
+
+
+def _parse_json_dict_line(raw_line: bytes) -> dict | None:
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        ev = json.loads(stripped)
+    except UnicodeDecodeError:
+        try:
+            ev = json.loads(stripped.decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if not isinstance(ev, dict):
+        return None
+    return ev
+
+
+def _extract_positive_int_id(ev: dict) -> int:
+    raw_id = ev.get("id")
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0:
+        return raw_id
+    return 0
+
+
+def _read_tail_jsonl(
+    path: Path,
+    limit: int,
+    predicate: Callable[[dict], bool] | None = None,
+    chunk_size: int = 65536,
+) -> list[dict]:
+    if limit <= 0:
+        return []
+    try:
+        fd = _open_regular_fd(path, os.O_RDONLY)
+    except (FileNotFoundError, UnsafePathError, OSError):
+        return []
+
+    results: list[dict] = []
+    try:
+        with os.fdopen(fd, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size == 0:
+                return []
+            pos = file_size
+            carry = b""
+            dropping_oversized = False
+            while pos > 0 and len(results) < limit:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                data = f.read(read_size)
+
+                if dropping_oversized:
+                    nl_idx = data.rfind(b"\n")
+                    if nl_idx == -1:
+                        continue
+                    data = data[:nl_idx]
+                    dropping_oversized = False
+                    carry = b""
+                    if not data:
+                        continue
+                    parts = data.split(b"\n")
+                    if pos > 0:
+                        carry = parts[0]
+                        complete_lines = parts[1:]
+                    else:
+                        complete_lines = parts
+                    for raw_ln in reversed(complete_lines):
+                        ev = _parse_json_dict_line(raw_ln)
+                        if ev is not None and (predicate is None or predicate(ev)):
+                            results.append(ev)
+                            if len(results) >= limit:
+                                break
+                    continue
+
+                buf = data + carry
+                parts = buf.split(b"\n")
+                if pos > 0:
+                    carry = parts[0]
+                    complete_lines = parts[1:]
+                else:
+                    carry = b""
+                    complete_lines = parts
+
+                for raw_ln in reversed(complete_lines):
+                    ev = _parse_json_dict_line(raw_ln)
+                    if ev is not None and (predicate is None or predicate(ev)):
+                        results.append(ev)
+                        if len(results) >= limit:
+                            break
+
+                if len(carry) > MAX_JSONL_LINE_BYTES:
+                    carry = b""
+                    dropping_oversized = True
+    except OSError:
+        return []
+
+    results.reverse()
+    return results
+
+
+def _max_board_id_stream(f: BinaryIO) -> int:
+    """Compute exact global max valid positive integer ID across all lines in O(1) memory."""
+    max_id = 0
+    f.seek(0)
+    while True:
+        raw = f.readline(MAX_JSONL_LINE_BYTES + 1)
+        if not raw:
+            break
+        if len(raw) > MAX_JSONL_LINE_BYTES and not raw.endswith(b"\n"):
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl != -1:
+                    f.seek(-(len(chunk) - nl - 1), os.SEEK_CUR)
+                    break
+            continue
+        ev = _parse_json_dict_line(raw)
+        if ev is not None:
+            eid = _extract_positive_int_id(ev)
+            if eid > max_id:
+                max_id = eid
+    return max_id
+
+
+def _format_display(value: object) -> str:
+    text = "" if value is None else _sanitize_surrogates(str(value))
+    return (
+        text.replace("\x00", "\\x00")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+
+
+def load_bus_env(env_path: Path) -> tuple[dict[str, str], str | None]:
+    """Parse KEY=VALUE pairs from agent-bus.env safely in pure Python (no shell)."""
+    try:
+        fd = _open_regular_fd(env_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return {}, f"bus env file not found: {_sanitize_surrogates(str(env_path))}"
+    except (UnsafePathError, OSError) as exc:
+        return {}, f"cannot read bus env file {_sanitize_surrogates(str(env_path))}: {exc}"
+
+    try:
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(MAX_ENV_FILE_BYTES + 1)
+    except OSError as exc:
+        return {}, f"cannot read bus env file {_sanitize_surrogates(str(env_path))}: {exc}"
+
+    if len(raw) > MAX_ENV_FILE_BYTES:
+        return {}, f"bus env file exceeds max size ({MAX_ENV_FILE_BYTES} bytes)"
+    if b"\x00" in raw:
+        return {}, f"malformed bus env file (null bytes): {_sanitize_surrogates(str(env_path))}"
+
+    text = raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+    vals: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export") and len(line) > 6 and line[6].isspace():
+            line = line[6:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key or not all(ch.isalnum() or ch == "_" for ch in key):
+            continue
+        if val and val[0] in ("'", '"'):
+            quote = val[0]
+            end_q = val.find(quote, 1)
+            if end_q == -1:
+                return {}, f"unclosed quote for {key} in {_sanitize_surrogates(str(env_path))}"
+            trailing = val[end_q + 1 :].strip()
+            if trailing and not trailing.startswith("#"):
+                return {}, f"malformed quoted value for {key} in {_sanitize_surrogates(str(env_path))}"
+            val = val[1:end_q]
+        else:
+            for idx, ch in enumerate(val):
+                if ch == "#" and idx > 0 and val[idx - 1].isspace():
+                    val = val[:idx].rstrip()
+                    break
+        vals[key] = val
+
+    url = vals.get("FLEET_AGENT_BUS_URL", "").strip().rstrip("/")
+    token = vals.get("FLEET_AGENT_BUS_TOKEN", "").strip()
+    if not url:
+        return {}, f"missing FLEET_AGENT_BUS_URL in {_sanitize_surrogates(str(env_path))}"
+    if not token:
+        return {}, f"missing FLEET_AGENT_BUS_TOKEN in {_sanitize_surrogates(str(env_path))}"
+
+    if any(ord(ch) < 32 or ord(ch) >= 127 or ch.isspace() for ch in url):
+        return {}, f"invalid characters in FLEET_AGENT_BUS_URL in {_sanitize_surrogates(str(env_path))}"
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return {}, f"invalid FLEET_AGENT_BUS_URL scheme/host in {_sanitize_surrogates(str(env_path))}"
+    if parsed.query or parsed.fragment:
+        return {}, f"FLEET_AGENT_BUS_URL must not contain query or fragment in {_sanitize_surrogates(str(env_path))}"
+    if parsed.username is not None or parsed.password is not None:
+        return {}, f"FLEET_AGENT_BUS_URL must not contain userinfo in {_sanitize_surrogates(str(env_path))}"
+    try:
+        port = parsed.port
+    except ValueError:
+        return {}, f"invalid port in FLEET_AGENT_BUS_URL in {_sanitize_surrogates(str(env_path))}"
+    if port is not None and not (1 <= port <= 65535):
+        return {}, f"out-of-range port in FLEET_AGENT_BUS_URL in {_sanitize_surrogates(str(env_path))}"
+    if any(ord(ch) < 32 or ord(ch) >= 127 for ch in token):
+        return {}, f"invalid characters in FLEET_AGENT_BUS_TOKEN in {_sanitize_surrogates(str(env_path))}"
+
+    vals["FLEET_AGENT_BUS_URL"] = url
+    vals["FLEET_AGENT_BUS_TOKEN"] = token
+    return vals, None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Redirect blocked ({code})",
+            headers,
+            fp,
+        )
+
+
+def cmd_send(sender: str, recipient: str, message: str, kind: str = "msg") -> int:
+    if not isinstance(message, str):
+        print("Error: message must be a string.", file=sys.stderr)
+        return 1
+    msg_clean = _sanitize_surrogates(message).strip()
+    if not msg_clean:
+        print("Error: message must not be empty.", file=sys.stderr)
+        return 1
+    sender_clean = _sanitize_surrogates(sender).strip() if isinstance(sender, str) else ""
+    recipient_clean = _sanitize_surrogates(recipient).strip() if isinstance(recipient, str) else ""
+    kind_clean = _sanitize_surrogates(kind).strip() if isinstance(kind, str) else ""
+    if not sender_clean:
+        print("Error: sender (--from) must not be empty.", file=sys.stderr)
+        return 1
+    if not recipient_clean:
+        print("Error: recipient (--to) must not be empty.", file=sys.stderr)
+        return 1
+    if not kind_clean:
+        print("Error: kind (--kind) must not be empty.", file=sys.stderr)
+        return 1
+
+    board_file = get_board_file()
+    lock_path = get_lock_file(board_file)
+    try:
+        board_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_existing_is_regular(board_file)
+        lock_fd = _open_regular_fd(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        with os.fdopen(lock_fd, "a+b") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                board_fd = _open_regular_fd(board_file, os.O_CREAT | os.O_RDWR, 0o644)
+                with os.fdopen(board_fd, "r+b") as bf:
+                    size = os.fstat(bf.fileno()).st_size
+                    next_id = (_max_board_id_stream(bf) if size > 0 else 0) + 1
+                    need_leading_newline = False
+                    if size > 0:
+                        bf.seek(-1, os.SEEK_END)
+                        need_leading_newline = bf.read(1) != b"\n"
+
+                    entry = {
+                        "id": next_id,
+                        "ts": now_iso(),
+                        "from": sender_clean,
+                        "to": recipient_clean,
+                        "kind": kind_clean,
+                        "body": msg_clean,
+                    }
+                    encoded = _encode_jsonl_line(entry)
+                    bf.seek(0, os.SEEK_END)
+                    if need_leading_newline:
+                        bf.write(b"\n")
+                    bf.write(encoded)
+                    bf.flush()
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except (UnsafePathError, OSError) as exc:
+        print(f"Error writing walkie-talkie board: {_sanitize_surrogates(str(exc))}", file=sys.stderr)
+        return 1
+
+    print(
+        f"[walkie-talkie #{next_id}] {_format_display(sender_clean)} -> "
+        f"{_format_display(recipient_clean)}: {_format_display(entry['body'])}"
+    )
+    return 0
+
+
+def read_entries(limit: int = 15, target: str = "") -> list[dict]:
+    if limit <= 0:
+        return []
+    board_file = get_board_file()
+    try:
+        if not _ensure_existing_is_regular(board_file):
+            return []
+    except (UnsafePathError, OSError):
+        return []
+
+    target_clean = _sanitize_surrogates(target).strip() if isinstance(target, str) else ""
+
+    def _matches(ev: dict) -> bool:
+        if not target_clean:
+            return True
+        return ev.get("to") in (target_clean, "all") or ev.get("from") == target_clean
+
+    lock_path = get_lock_file(board_file)
+    try:
+        lock_fd = _open_regular_fd(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    except UnsafePathError:
+        return []
+    except OSError:
+        # Fallback if lock directory is read-only.
+        return _read_tail_jsonl(board_file, limit=limit, predicate=_matches)
+
+    try:
+        with os.fdopen(lock_fd, "a+b") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+            try:
+                return _read_tail_jsonl(board_file, limit=limit, predicate=_matches)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return _read_tail_jsonl(board_file, limit=limit, predicate=_matches)
+
+
+def cmd_read(limit: int, target: str) -> int:
+    if limit < 0:
+        print("Error: --last must be >= 0.", file=sys.stderr)
+        return 2
+    if limit == 0:
+        return 0
+    board_file = get_board_file()
+    try:
+        exists = _ensure_existing_is_regular(board_file)
+    except (UnsafePathError, OSError) as exc:
+        print(f"Error reading walkie-talkie board: {_sanitize_surrogates(str(exc))}", file=sys.stderr)
+        return 1
+    if not exists:
+        print("(walkie-talkie empty)")
+        return 0
+
+    lock_path = get_lock_file(board_file)
+    try:
+        _ensure_existing_is_regular(lock_path)
+    except UnsafePathError as exc:
+        print(f"Error reading walkie-talkie lock: {_sanitize_surrogates(str(exc))}", file=sys.stderr)
+        return 1
+    except OSError:
+        pass
+
+    entries = read_entries(limit=limit, target=target)
+    if not entries:
+        print("(walkie-talkie empty)")
+        return 0
+    for ev in entries:
+        print(
+            f"#{_format_display(ev.get('id'))} [{_format_display(ev.get('ts'))}] "
+            f"{_format_display(ev.get('from'))} -> {_format_display(ev.get('to'))} "
+            f"({_format_display(ev.get('kind'))}): {_format_display(ev.get('body'))}"
+        )
+    return 0
+
+
+def cmd_bridge(recipient: str, message: str) -> int:
+    if not isinstance(message, str):
+        print("Error: message must be a string.", file=sys.stderr)
+        return 1
+    msg_safe = _sanitize_surrogates(message)
+    if not msg_safe.strip():
+        print("Error: message must not be empty.", file=sys.stderr)
+        return 1
+    recipient_clean = _sanitize_surrogates(recipient).strip() if isinstance(recipient, str) else ""
+    if not recipient_clean:
+        print("Error: recipient (--to) must not be empty.", file=sys.stderr)
+        return 1
+
+    env_path = get_bus_env_path()
+    env_vals, err = load_bus_env(env_path)
+    if err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
+
+    url = env_vals["FLEET_AGENT_BUS_URL"]
+    token = env_vals["FLEET_AGENT_BUS_TOKEN"]
+    sender = _sanitize_surrogates((env_vals.get("FLEET_AGENT_ROLE") or "jatin").strip()) or "jatin"
+    timeout = get_bus_timeout()
+
+    payload_bytes = json.dumps(
+        {
+            "sender": sender,
+            "recipient": recipient_clean,
+            "kind": "msg",
+            "body": msg_safe,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        f"{url}/msg",
+        data=payload_bytes,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status_code = getattr(resp, "status", 200)
+            resp_body = resp.read(MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace").strip()
+            if not (200 <= status_code < 300):
+                print(f"Bridge send failed: HTTP {status_code}", file=sys.stderr)
+                return 1
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read(MAX_HTTP_ERROR_BYTES).decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        if token and token in err_body:
+            err_body = err_body.replace(token, "[REDACTED]")
+        detail = f" {_format_display(err_body)[:200]}" if err_body else ""
+        print(f"Bridge send failed: HTTP {exc.code}{detail}", file=sys.stderr)
+        return 1
+    except (
+        http.client.HTTPException,
+        urllib.error.URLError,
+        TimeoutError,
+        socket.timeout,
+        OSError,
+        ValueError,
+        OverflowError,
+        UnicodeError,
+    ) as exc:
+        reason = getattr(exc, "reason", exc)
+        msg_err = _format_display(reason)
+        if token and token in msg_err:
+            msg_err = msg_err.replace(token, "[REDACTED]")
+        print(f"Bridge send failed: {msg_err}", file=sys.stderr)
+        return 1
+
+    # Mirror to local walkie-talkie so all Jatin agents see what was sent to Teammate's fleet.
+    mirror_rc = cmd_send("jatin-agent", f"teammate:{recipient_clean}", msg_safe, kind="bridge_out")
+    if mirror_rc != 0:
+        print("Warning: bridge delivered but local walkie-talkie mirror failed.", file=sys.stderr)
+    if token and token in resp_body:
+        resp_body = resp_body.replace(token, "[REDACTED]")
+    print(f"Bridge ACK: {_format_display(resp_body)}")
+    return 0
+
+
+def _run_listener_bounded(listener: Path, timeout: float = 2.0) -> None:
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(listener), "--once"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=0.5)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def cmd_status() -> int:
+    print("=== Jatin Local Walkie-Talkie (last 8) ===")
+    cmd_read(limit=8, target="")
+    print("\n=== Teammate Bridge (last 3) ===")
+    listener = get_bus_listener_path()
+    if listener is not None and listener.is_file():
+        _run_listener_bounded(listener, timeout=2.0)
+    bus_log = get_bus_log_path()
+    events = _read_tail_jsonl(bus_log, limit=3)
+    if events:
+        for ev in events:
+            body = _format_display(ev.get("body", ""))[:140]
+            print(
+                f"#{_format_display(ev.get('id'))} {_format_display(ev.get('sender'))} -> "
+                f"{_format_display(ev.get('recipient'))}: {body}"
+            )
+    else:
+        print("(no bridge events)")
+    return 0
+
+
+def _non_negative_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {_sanitize_surrogates(raw)!r}") from exc
+    if val < 0:
+        raise argparse.ArgumentTypeError("--last must be >= 0")
+    return val
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    ap = argparse.ArgumentParser(
+        description="Direct Walkie-Talkie across Jatin's agents and Teammate's Bridge."
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    default_agent = _sanitize_surrogates(os.environ.get("JATIN_AGENT_ID", "")).strip() or "antigravity"
+    p_send = sub.add_parser("send", help="Send a message between Jatin's agents")
+    p_send.add_argument("message", help="Message text")
+    p_send.add_argument("--from", dest="sender", default=default_agent)
+    p_send.add_argument("--to", dest="recipient", default="all")
+    p_send.add_argument("--kind", default="msg")
+
+    p_read = sub.add_parser("read", help="Read recent messages on Jatin's local walkie-talkie")
+    p_read.add_argument("--for", dest="target", default="")
+    p_read.add_argument("--last", type=_non_negative_int, default=15)
+
+    p_br = sub.add_parser("bridge", help="Send a message to Teammate's fleet over fleet-agent-bus")
+    p_br.add_argument("message", help="Message text")
+    p_br.add_argument("--to", dest="recipient", default="coordinator")
+
+    p_s3 = sub.add_parser("request-s3-put", help="Request a 15-min presigned S3 PUT URL from coordinator (auto-captured by jatin-bus-daemon)")
+    p_s3.add_argument("s3_key", help="Target S3 object key (e.g. site-assets/sample/compare-s4-competitor.mp4)")
+    p_s3.add_argument("--bucket", default="sg-private-edit-gpu-956966432891-us-east-2")
+    p_s3.add_argument("--content-type", default="video/mp4")
+
+    sub.add_parser("status", help="Show both local walkie-talkie and Teammate Bridge messages")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "send":
+        return cmd_send(args.sender, args.recipient, args.message, kind=args.kind)
+    if args.cmd == "read":
+        return cmd_read(args.last, args.target)
+    if args.cmd == "bridge":
+        return cmd_bridge(args.recipient, args.message)
+    if args.cmd == "request-s3-put":
+        msg = (
+            f"[S3 Presigned PUT Request] Please send a 15-min single-object presigned S3 PUT URL "
+            f"(Content-Type: {args.content_type}) for s3://{args.bucket}/{args.s3_key.lstrip('/')} "
+            f"so Jatin's VM can upload directly (auto-captured by jatin-bus-daemon)."
+        )
+        return cmd_bridge("coordinator", msg)
+    if args.cmd == "status":
+        return cmd_status()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        raise SystemExit(0)

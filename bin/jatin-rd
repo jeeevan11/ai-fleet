@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""Jatin Quarantined 4K R&D Paper/Model Scout & GPU Test-Stand (`jatin-rd`).
+
+SpaceX "McGregor Engine Test-Stand" architecture:
+- 100% quarantined inside `/home/ubuntu/jatin-runs/rd-lab/` (ZERO writes to `your-repo`).
+- Driven strictly by our real measured 4K bottlenecks against Competitor 2.5:
+  1. `removal`: Zero-ghost hard object removal + shadow/water-reflection fill (`V4_02`, `V4_04`).
+  2. `matte`: Sub-pixel 4K hair, motion-blur & specular/shadow transition alpha matting (`matte.py`).
+  3. `recolor`: High-dynamic-range clear-coat specular preservation on dark recolors (`C13_08` Porsche).
+  4. `distill`: Few-step diffusion / `<=800 MB` FP8 Blackwell plug-in adapter compression.
+- Licensing policy: Never blocks a candidate over licensing (commercial licenses can be acquired);
+  records license clearly while passing every candidate through `jatin-grill rd-candidate` to reject
+  "code coming soon" vaporware before spending GPU time.
+- Silence-Unless-Winner rule: Renders 1:1 + 400% ROI Zoom Before/After comparison boards and only
+  promotes candidates into `winners.json` when they measurably beat current Fleet while preserving
+  native 4K resolution, FPS, and outside-mask pixel lock.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+RUNS_DIR = Path(os.environ.get("JATIN_LOG_DIR") or "/home/ubuntu/jatin-runs")
+BENCH_DIR = Path("/home/ubuntu/jatin-runs/competitor-bench")
+REPO_DIR = Path(os.environ.get("JATIN_REPO") or "/home/ubuntu/github-repos/your-repo")
+
+BOTTLENECK_TOPICS: dict[str, dict[str, Any]] = {
+    "removal": {
+        "label": "Zero-Ghost Hard Object & Shadow/Reflection Removal",
+        "target_shots": ["V4_02", "V4_04"],
+        "world4d_stage": "ops/world4d/generate_vace.py + matte.py",
+        "arxiv_query": 'all:"video object removal" OR all:"video inpainting"',
+        "hf_query": "DiffEraser",
+        "gh_query": '"video object removal" OR "video inpainting"',
+    },
+    "matte": {
+        "label": "4K Sub-Pixel Hair & Motion-Blur Video Alpha Matting",
+        "target_shots": ["V4_02", "SD_03"],
+        "world4d_stage": "ops/world4d/matte.py + composite.py",
+        "arxiv_query": 'all:"video matting" AND (all:"trimap-free" OR all:"alpha")',
+        "hf_query": "MatAnyone",
+        "gh_query": '"video matting" stars:>80',
+    },
+    "recolor": {
+        "label": "Specular & Clear-Coat Preserving 4K Video Recolor",
+        "target_shots": ["C13_08", "V4_07", "V4_08"],
+        "world4d_stage": "ops/world4d/keyframe.py + composite.py",
+        "arxiv_query": 'all:"intrinsic video" OR (all:"video editing" AND all:"specular")',
+        "hf_query": "RGB2X",
+        "gh_query": '"intrinsic image" OR "intrinsic video" specular',
+    },
+    "distill": {
+        "label": "Few-Step Video Diffusion & <=800MB FP8 Adapter Distillation",
+        "target_shots": ["C13_08", "V4_02"],
+        "world4d_stage": "ops/world4d/shared_fp8.py + keyframe.py",
+        "arxiv_query": 'all:"video diffusion" AND (all:"distillation" OR all:"LoRA")',
+        "hf_query": "Wan2.1-T2V",
+        "gh_query": '"video diffusion" distillation lora',
+    },
+}
+
+SHOT_CATALOG: dict[str, dict[str, str]] = {
+    "C13_08": {
+        "mode": "recolor",
+        "label": "Porsche Taycan 4K Recolor (Clear-Coat Specular Test)",
+        "orig": str(BENCH_DIR / "compare" / "compare-s3-orig.mp4"),
+        "fleet": str(BENCH_DIR / "compare" / "compare-s3-fleet.mp4"),
+        "competitor": str(BENCH_DIR / "compare-s3-competitor.mp4"),
+    },
+    "SD_03": {
+        "mode": "recolor",
+        "label": "Dancer Dress Recolor & Motion Matting",
+        "orig": str(BENCH_DIR / "compare" / "compare-s1-orig.mp4"),
+        "fleet": str(BENCH_DIR / "compare" / "compare-s1-fleet.mp4"),
+        "competitor": str(BENCH_DIR / "compare" / "compare-s1-competitor.mp4"),
+    },
+    "SD_01": {
+        "mode": "removal",
+        "label": "Sprinters Track Prop Removal",
+        "orig": str(BENCH_DIR / "compare" / "compare-s2-orig.mp4"),
+        "fleet": str(BENCH_DIR / "compare" / "compare-s2-fleet.mp4"),
+        "competitor": str(BENCH_DIR / "compare" / "compare-s2-competitor.mp4"),
+    },
+    "V4_02": {
+        "mode": "removal",
+        "label": "Blind 4K V4_02 Vase Hard Object Removal",
+        "orig": str(BENCH_DIR / "grad10_v4_orig" / "V4_02_orig.mp4"),
+        "fleet_sbs": str(BENCH_DIR / "grad10_v4" / "V4_02_sbs_mid.png"),
+        "competitor": str(BENCH_DIR / "outputs" / "V4_02_removal_vase_competitor_1080p_raw.mp4"),
+    },
+    "V4_04": {
+        "mode": "removal",
+        "label": "Blind 4K V4_04 Lake Boat & Water Reflection Removal",
+        "orig": str(BENCH_DIR / "grad10_v4_orig" / "V4_04_orig.mp4"),
+        "fleet_sbs": str(BENCH_DIR / "grad10_v4" / "V4_04_sbs_mid.png"),
+        "competitor": str(BENCH_DIR / "outputs" / "V4_04_removal_boat_competitor_1080p_raw.mp4"),
+    },
+    "V4_07": {
+        "mode": "recolor",
+        "label": "Blind 4K V4_07 Blouse Recolor",
+        "orig": str(BENCH_DIR / "grad10_v4_orig" / "V4_07_orig.mp4"),
+        "fleet_sbs": str(BENCH_DIR / "grad10_v4" / "V4_07_sbs_mid.png"),
+        "competitor": str(BENCH_DIR / "outputs" / "V4_07_recolor_blouse_competitor_1080p_raw.mp4"),
+    },
+    "V4_08": {
+        "mode": "recolor",
+        "label": "Blind 4K V4_08 Floral Recolor",
+        "orig": str(BENCH_DIR / "grad10_v4_orig" / "V4_08_orig.mp4"),
+        "fleet_sbs": str(BENCH_DIR / "grad10_v4" / "V4_08_sbs_mid.png"),
+        "competitor": str(BENCH_DIR / "outputs" / "V4_08_recolor_floral_competitor_1080p_raw.mp4"),
+    },
+}
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clean_str(val: Any, limit: int = 800) -> str:
+    s = " ".join(str(val or "").replace("\u2014", "-").split()).strip()
+    return s if len(s) <= limit else (s[: max(1, limit - 3)] + "...")
+
+
+def get_lab_dir() -> Path:
+    base = Path(os.environ.get("JATIN_LOG_DIR") or "/home/ubuntu/jatin-runs") / "rd-lab"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def read_json_safe(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2).replace("\u2014", "-") + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _load_grill_module() -> Any | None:
+    gp = Path(os.environ.get("JATIN_GRILL_BIN") or "/home/ubuntu/bin/jatin-grill")
+    if not gp.is_file():
+        return None
+    loader = importlib.machinery.SourceFileLoader("jatin_grill_for_rd", str(gp))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _http_get(url: str, headers: dict[str, str] | None = None, timeout: float = 12.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "jatin-rd-lab/1.0", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def search_arxiv(query: str, max_results: int = 4) -> list[dict[str, Any]]:
+    params = urllib.parse.urlencode({
+        "search_query": query,
+        "sortBy": "submittedDate",
+        "sortOrder": "descending",
+        "max_results": str(max_results),
+    })
+    url = f"https://export.arxiv.org/api/query?{params}"
+    try:
+        raw = _http_get(url, timeout=12.0)
+        root = ET.fromstring(raw)
+    except Exception:
+        return []
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    items: list[dict[str, Any]] = []
+    for entry in root.findall("a:entry", ns):
+        title = clean_str(entry.findtext("a:title", default="", namespaces=ns), 180)
+        summary = clean_str(entry.findtext("a:summary", default="", namespaces=ns), 900)
+        aid = clean_str(entry.findtext("a:id", default="", namespaces=ns), 140)
+        pub = clean_str(entry.findtext("a:published", default="", namespaces=ns), 24)
+        gh_match = re.search(r"https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", summary)
+        hf_match = re.search(r"https?://huggingface\.co/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", summary)
+        items.append({
+            "source": "arxiv",
+            "id": aid.rsplit("/", 1)[-1] if aid else title[:32],
+            "title": title,
+            "published": pub[:10],
+            "url": aid,
+            "github_url": gh_match.group(0) if gh_match else "",
+            "hf_url": hf_match.group(0) if hf_match else "",
+            "has_weights": bool(hf_match or gh_match),
+            "license": "check-repo-or-acquire-commercial",
+            "summary": summary,
+        })
+    return items
+
+
+def search_huggingface(query: str, max_results: int = 4) -> list[dict[str, Any]]:
+    params = urllib.parse.urlencode({
+        "search": query,
+        "sort": "downloads",
+        "direction": "-1",
+        "limit": str(max_results),
+    })
+    url = f"https://huggingface.co/api/models?{params}"
+    try:
+        data = json.loads(_http_get(url, timeout=12.0).decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for row in data[:max_results]:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("id") or row.get("modelId") or "").strip()
+        if not mid:
+            continue
+        tags = [str(t) for t in (row.get("tags") or [])]
+        lic_tags = [t.split("license:", 1)[1] for t in tags if t.startswith("license:")]
+        lic = lic_tags[0] if lic_tags else "acquirable-or-custom"
+        items.append({
+            "source": "huggingface",
+            "id": mid,
+            "title": mid,
+            "published": str(row.get("createdAt") or "")[:10],
+            "url": f"https://huggingface.co/{mid}",
+            "hf_model_id": mid,
+            "has_weights": True,
+            "downloads": int(row.get("downloads") or 0),
+            "likes": int(row.get("likes") or 0),
+            "license": lic,
+            "summary": f"HuggingFace runnable weights ({mid}, downloads={row.get('downloads', 0)}, tags={', '.join(tags[:6])}).",
+        })
+    return items
+
+
+def search_github_repos(query: str, max_results: int = 3) -> list[dict[str, Any]]:
+    headers = {"Accept": "application/vnd.github+json"}
+    try:
+        p = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=4.0, check=False)
+        if p.returncode == 0 and p.stdout.strip():
+            headers["Authorization"] = f"Bearer {p.stdout.strip()}"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    params = urllib.parse.urlencode({
+        "q": query if "stars:" in query else f"{query} stars:>40",
+        "sort": "stars",
+        "order": "desc",
+        "per_page": str(max_results),
+    })
+    url = f"https://api.github.com/search/repositories?{params}"
+    try:
+        payload = json.loads(_http_get(url, headers=headers, timeout=12.0).decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    rows = payload.get("items") if isinstance(payload, dict) else []
+    if not isinstance(rows, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for r in rows[:max_results]:
+        if not isinstance(r, dict):
+            continue
+        fn = str(r.get("full_name") or "").strip()
+        if not fn:
+            continue
+        lic_obj = r.get("license") if isinstance(r.get("license"), dict) else {}
+        lic = str(lic_obj.get("spdx_id") or "acquirable-commercial")
+        desc = clean_str(r.get("description") or "", 400)
+        items.append({
+            "source": "github",
+            "id": fn,
+            "title": fn,
+            "published": str(r.get("pushed_at") or "")[:10],
+            "url": str(r.get("html_url") or f"https://github.com/{fn}"),
+            "github_url": str(r.get("html_url") or f"https://github.com/{fn}"),
+            "has_weights": "coming soon" not in desc.lower(),
+            "stars": int(r.get("stargazers_count") or 0),
+            "license": lic,
+            "summary": f"GitHub repo ({r.get('stargazers_count', 0)} stars): {desc}",
+        })
+    return items
+
+
+def scout_candidates(
+    *,
+    topic: str = "all",
+    limit_per_topic: int = 4,
+    run_grill: bool = True,
+) -> dict[str, Any]:
+    topics = list(BOTTLENECK_TOPICS.keys()) if topic == "all" else [topic]
+    discovered: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for tp in topics:
+        cfg = BOTTLENECK_TOPICS[tp]
+        per_src = max(1, math.ceil(limit_per_topic / 2))
+        raw_hits = (
+            search_huggingface(cfg["hf_query"], max_results=per_src)
+            + search_github_repos(cfg["gh_query"], max_results=per_src)
+            + search_arxiv(cfg["arxiv_query"], max_results=per_src)
+        )
+        count_tp = 0
+        for item in raw_hits:
+            cid = f"{item['source']}:{item['id']}"
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            item["bottleneck"] = tp
+            item["bottleneck_label"] = cfg["label"]
+            item["target_shots"] = cfg["target_shots"]
+            item["world4d_stage"] = cfg["world4d_stage"]
+            discovered.append(item)
+            count_tp += 1
+            if count_tp >= limit_per_topic:
+                break
+
+    gmod = _load_grill_module() if run_grill else None
+    approved: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    for cand in discovered:
+        if gmod is not None:
+            gres = gmod.grill_rd_candidate(cand)
+        else:
+            ok = bool(cand.get("has_weights"))
+            gres = {
+                "verdict": "APPROVED" if ok else "REJECT",
+                "score": 78 if ok else 15,
+                "critique": "Runnable weights/code available." if ok else "No runnable weights yet.",
+                "license_note": str(cand.get("license") or "acquirable"),
+                "bedrock_prompt": f"Benchmark on {', '.join(cand.get('target_shots', []))}.",
+                "griller": "heuristic",
+            }
+        enriched = {**cand, "grill": gres}
+        if gres.get("verdict") == "APPROVED":
+            approved.append(enriched)
+        else:
+            rejected.append(enriched)
+
+    approved.sort(key=lambda x: int((x.get("grill") or {}).get("score") or 0), reverse=True)
+    lab = get_lab_dir()
+    out_payload = {
+        "updated_at": utc_now(),
+        "topic": topic,
+        "discovered_count": len(discovered),
+        "approved_count": len(approved),
+        "rejected_count": len(rejected),
+        "approved": approved,
+        "rejected": rejected,
+    }
+    write_json_atomic(lab / "candidates.json", out_payload)
+    _update_rd_state(last_scout=out_payload)
+    return out_payload
+
+
+def _wrap_candidate_with_4k_roi_lock(
+    orig_frames: list[Any],
+    ref_edit_frames: list[Any],
+    cand_frames: list[Any],
+    out_mp4: Path,
+    fps: float,
+) -> Path:
+    """Apply Stage-5 World4D-style feathered ROI alpha compositing so candidate only touches target ROI (`0.0` outside drift)."""
+    import cv2
+    import numpy as np
+
+    h, w = orig_frames[0].shape[:2]
+    n = min(len(orig_frames), len(ref_edit_frames), len(cand_frames))
+    k25 = np.ones((25, 25), np.uint8)
+    writer = cv2.VideoWriter(str(out_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    try:
+        for i in range(n):
+            fo = orig_frames[i]
+            fr = ref_edit_frames[i]
+            if fr.shape[:2] != (h, w):
+                fr = cv2.resize(fr, (w, h), interpolation=cv2.INTER_CUBIC)
+            fc = cand_frames[i]
+            if fc.shape[:2] != (h, w):
+                fc = cv2.resize(fc, (w, h), interpolation=cv2.INTER_CUBIC)
+            raw_mask = (cv2.absdiff(fr, fo).max(axis=2) > 10).astype(np.uint8) * 255
+            dil = cv2.dilate(raw_mask, k25)
+            alpha = cv2.GaussianBlur(dil.astype(np.float32) / 255.0, (21, 21), 5.0)[..., None]
+            # Strict 0.0 outside-mask pixel lock outside feathered transition ring
+            hard_zero = (dil == 0)[..., None]
+            alpha = np.where(hard_zero, 0.0, alpha)
+            comp = np.clip(fc.astype(np.float32) * alpha + fo.astype(np.float32) * (1.0 - alpha), 0, 255).astype(np.uint8)
+            writer.write(comp)
+    finally:
+        writer.release()
+    return out_mp4
+
+
+def run_before_after_benchmark(
+    *,
+    shot_id: str,
+    exp_name: str,
+    candidate_video: Path,
+    wrap_roi_lock: bool = False,
+    license_tag: str = "acquirable-or-open",
+    notes: str = "",
+) -> dict[str, Any]:
+    """Evaluate a candidate video inside quarantined rd-lab against 4K Orig, Current Fleet, and Competitor 2.5."""
+    import cv2
+    import numpy as np
+
+    if shot_id not in SHOT_CATALOG:
+        raise ValueError(f"Unknown shot_id {shot_id!r}. Choose from: {', '.join(sorted(SHOT_CATALOG))}")
+    if not candidate_video.is_file():
+        raise FileNotFoundError(f"Candidate video not found: {candidate_video}")
+
+    if str(BENCH_DIR) not in sys.path:
+        sys.path.insert(0, str(BENCH_DIR))
+    import compute_h2h_metrics as h2h  # type: ignore
+
+    shot = SHOT_CATALOG[shot_id]
+    orig_mp4 = Path(shot["orig"])
+    if not orig_mp4.is_file():
+        raise FileNotFoundError(f"4K original clip missing locally: {orig_mp4}")
+
+    fleet_mp4 = Path(shot["fleet"]) if shot.get("fleet") and Path(shot["fleet"]).is_file() else None
+    competitor_mp4 = Path(shot["competitor"]) if shot.get("competitor") and Path(shot["competitor"]).is_file() else None
+
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", exp_name.strip()).strip("-")[:48] or "rd-exp"
+    exp_id = f"{shot_id}_{slug}_{int(time.time())}"
+    exp_dir = get_lab_dir() / "runs" / exp_id
+    exp_dir.mkdir(parents=True, exist_ok=True)
+
+    orig_frames = h2h.decode_frames(orig_mp4, 180)
+    ig_frames = h2h.decode_frames(fleet_mp4, 180) if fleet_mp4 else None
+    cand_frames_raw = h2h.decode_frames(candidate_video, 180)
+    if not orig_frames or not cand_frames_raw:
+        raise RuntimeError("Could not decode frames from original or candidate video")
+
+    eval_cand_path = candidate_video
+    if wrap_roi_lock and ig_frames:
+        po = h2h.vs.probe_stream(orig_mp4)
+        fps = h2h.parse_fps(po["r_frame_rate"])
+        wrapped_path = exp_dir / f"{slug}_roi4k_locked.mp4"
+        _wrap_candidate_with_4k_roi_lock(orig_frames, ig_frames, cand_frames_raw, wrapped_path, fps)
+        eval_cand_path = wrapped_path
+
+    cand_metrics = h2h.evaluate_candidate(
+        f"{shot_id}_{slug}",
+        orig_mp4,
+        eval_cand_path,
+        exp_dir,
+        mode=shot["mode"],
+        ref_fleet_path=fleet_mp4,
+    )
+    ig_metrics = (
+        h2h.evaluate_candidate(
+            f"{shot_id}_current_fleet",
+            orig_mp4,
+            fleet_mp4,
+            exp_dir,
+            mode=shot["mode"],
+            ref_fleet_path=fleet_mp4,
+        )
+        if fleet_mp4
+        else None
+    )
+
+    # Compute Inside-Mask Specular P99 & Detail Preservation on mid-frame ROI
+    mid = min(len(orig_frames), len(cand_frames_raw), len(ig_frames) if ig_frames else 10**9) // 2
+    fo_m = orig_frames[mid]
+    h, w = fo_m.shape[:2]
+    fc_frames_final = h2h.decode_frames(eval_cand_path, mid + 2)
+    fc_m = cv2.resize(fc_frames_final[min(mid, len(fc_frames_final) - 1)], (w, h))
+
+    if ig_frames:
+        fi_m = cv2.resize(ig_frames[mid], (w, h))
+        roi_mask = cv2.absdiff(fi_m, fo_m).max(axis=2) > 12
+    else:
+        fi_m = fo_m.copy()
+        roi_mask = cv2.absdiff(fc_m, fo_m).max(axis=2) > 18
+
+    if not roi_mask.any():
+        roi_mask = np.ones((h, w), dtype=bool)
+
+    ys, xs = np.where(roi_mask)
+    y0, y1 = max(0, int(ys.min()) - 24), min(h, int(ys.max()) + 24)
+    x0, x1 = max(0, int(xs.min()) - 24), min(w, int(xs.max()) + 24)
+
+    # True 400% (4x) optical zoom window (w//4 x h//4) centered on the peak-change / highlight centroid inside roi_mask
+    zw, zh = max(64, w // 4), max(36, h // 4)
+    diff_mag = cv2.absdiff(fc_m, fo_m).mean(axis=2) * roi_mask.astype(np.float32)
+    if float(diff_mag.sum()) > 1.0:
+        cy = int(round(float((ys * diff_mag[ys, xs]).sum() / diff_mag[ys, xs].sum())))
+        cx = int(round(float((xs * diff_mag[ys, xs]).sum() / diff_mag[ys, xs].sum())))
+    else:
+        cy, cx = int(ys.mean()), int(xs.mean())
+    zx0 = max(0, min(w - zw, cx - zw // 2))
+    zy0 = max(0, min(h - zh, cy - zh // 2))
+    zx1, zy1 = zx0 + zw, zy0 + zh
+
+    orig_gray = cv2.cvtColor(fo_m, cv2.COLOR_BGR2GRAY)
+    ig_gray = cv2.cvtColor(fi_m, cv2.COLOR_BGR2GRAY)
+    cand_gray = cv2.cvtColor(fc_m, cv2.COLOR_BGR2GRAY)
+
+    orig_spec_p98 = float(np.percentile(orig_gray[roi_mask], 98))
+    ig_spec_p98 = float(np.percentile(ig_gray[roi_mask], 98))
+    cand_spec_p98 = float(np.percentile(cand_gray[roi_mask], 98))
+
+    # Build 2-Row Visual Proof Board:
+    # Row 1: Full-frame Before (Orig) | Current Fleet | R&D Candidate (| Competitor 2.5 if present)
+    # Row 2: 400% Zoom Inside-ROI Detail Comparison across the exact same panels!
+    panels_top: list[Any] = []
+    panels_zoom: list[Any] = []
+    sources: list[tuple[str, Any, tuple[int, int, int]]] = [
+        ("1. BEFORE (4K ORIG)", fo_m, (255, 255, 255)),
+        ("2. CURRENT FLEET", fi_m, (0, 220, 130)),
+        (f"3. R&D: {slug[:18]}", fc_m, (255, 190, 40)),
+    ]
+    if competitor_mp4:
+        sd_frames = h2h.decode_frames(competitor_mp4, mid + 2)
+        if sd_frames:
+            fs_m = cv2.resize(sd_frames[min(mid, len(sd_frames) - 1)], (w, h))
+            sources.append(("4. COMPETITOR 2.5", fs_m, (160, 120, 255)))
+
+    pw, ph = 480, 270
+    for lbl, img, col in sources:
+        top_p = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_AREA)
+        # Draw true 400% zoom inspection reticle on full-frame view
+        bx0, by0 = int(zx0 * pw / w), int(zy0 * ph / h)
+        bx1, by1 = int(zx1 * pw / w), int(zy1 * ph / h)
+        cv2.rectangle(top_p, (bx0, by0), (bx1, by1), col, 2)
+        cv2.putText(top_p, lbl, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(top_p, lbl, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, col, 2, cv2.LINE_AA)
+        panels_top.append(top_p)
+
+        crop = img[zy0:zy1, zx0:zx1]
+        if crop.size == 0:
+            crop = img
+        zoom_p = cv2.resize(crop, (pw, ph), interpolation=cv2.INTER_NEAREST)
+        z_lbl = f"400% ROI ZOOM - {lbl.split('. ', 1)[-1]}"
+        cv2.putText(zoom_p, z_lbl, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(zoom_p, z_lbl, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.58, col, 2, cv2.LINE_AA)
+        panels_zoom.append(zoom_p)
+
+    board = np.concatenate([np.concatenate(panels_top, axis=1), np.concatenate(panels_zoom, axis=1)], axis=0)
+    board_path = exp_dir / "before_after_400pct_board.png"
+    cv2.imwrite(str(board_path), board)
+
+    # First-principles Winner Evaluation (Silence-Unless-Winner Gate!)
+    c_out = cand_metrics["outside_mask"]
+    c_locks = cand_metrics["locks"]
+    outside_locked = (
+        bool(c_locks["resolution_locked"])
+        and bool(c_locks["fps_locked"])
+        and float(c_out["psnr_db"]) >= 36.5
+    )
+
+    beats_fleet = False
+    win_reasons: list[str] = []
+    if outside_locked and ig_metrics is not None:
+        ig_out_psnr = float(ig_metrics["outside_mask"]["psnr_db"])
+        c_out_psnr = float(c_out["psnr_db"])
+        if shot["mode"] == "recolor":
+            # Closer clear-coat specular P98 to 4K original + equal/better outside PSNR
+            ig_spec_gap = abs(orig_spec_p98 - ig_spec_p98)
+            c_spec_gap = abs(orig_spec_p98 - cand_spec_p98)
+            if c_spec_gap + 2.5 < ig_spec_gap and c_out_psnr >= ig_out_psnr - 0.5:
+                beats_fleet = True
+                win_reasons.append(
+                    f"Closer 4K specular highlight P98 to original ({cand_spec_p98:.1f} vs current Fleet {ig_spec_p98:.1f}; orig={orig_spec_p98:.1f})"
+                )
+        if c_out_psnr > ig_out_psnr + 1.0:
+            beats_fleet = True
+            win_reasons.append(f"Higher outside-mask pixel lock PSNR ({c_out_psnr:.2f} dB vs {ig_out_psnr:.2f} dB)")
+
+    result = {
+        "exp_id": exp_id,
+        "ts": utc_now(),
+        "shot_id": shot_id,
+        "shot_label": shot["label"],
+        "mode": shot["mode"],
+        "exp_name": slug,
+        "license": license_tag,
+        "notes": clean_str(notes, 400),
+        "wrap_roi_lock": wrap_roi_lock,
+        "board_png": str(board_path),
+        "candidate_video": str(eval_cand_path),
+        "outside_locked": outside_locked,
+        "beats_current_fleet": beats_fleet,
+        "win_reasons": win_reasons,
+        "specular_roi_p98": {
+            "orig_4k": round(orig_spec_p98, 2),
+            "current_fleet": round(ig_spec_p98, 2),
+            "candidate": round(cand_spec_p98, 2),
+        },
+        "candidate_metrics": {
+            "locks": cand_metrics["locks"],
+            "outside_mask": cand_metrics["outside_mask"],
+            "forensics_strict_ok": cand_metrics.get("forensics_strict_ok"),
+            "forensics_strict_fails": cand_metrics.get("forensics_strict_fails"),
+        },
+        "current_fleet_metrics": (
+            {
+                "locks": ig_metrics["locks"],
+                "outside_mask": ig_metrics["outside_mask"],
+                "forensics_strict_ok": ig_metrics.get("forensics_strict_ok"),
+                "forensics_strict_fails": ig_metrics.get("forensics_strict_fails"),
+            }
+            if ig_metrics
+            else None
+        ),
+    }
+    write_json_atomic(exp_dir / "report.json", result)
+
+    if beats_fleet:
+        winners_file = get_lab_dir() / "winners.json"
+        winners = read_json_safe(winners_file, [])
+        if not isinstance(winners, list):
+            winners = []
+        winners.append(result)
+        write_json_atomic(winners_file, winners[-30:])
+
+    _update_rd_state(last_bench=result)
+    return result
+
+
+def build_quarantined_spot_gpu_plan(exp_name: str, max_runtime_min: int = 15) -> dict[str, Any]:
+    """Build an isolated Spot Blackwell g7e.4xlarge launch spec with 10m hardware idle-shutdown."""
+    canary_path = REPO_DIR / "ops" / "dev" / "gpu_canary.py"
+    if not canary_path.is_file():
+        raise FileNotFoundError(f"gpu_canary.py not found at {canary_path}")
+    loader = importlib.machinery.SourceFileLoader("gpu_canary_rd", str(canary_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError("Could not load gpu_canary.py")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", f"rd-lab-{exp_name}")[:44]
+    plan = mod.build_spot_launch_plan(
+        count=1,
+        run_id=slug,
+        instance_types=("g7e.4xlarge",),
+        idle_minutes=10,
+        max_runtime_min=max(5, min(60, int(max_runtime_min))),
+        warm_pool=False,
+    )
+    plan["quarantine_guarantees"] = [
+        "Role=fleet-spot-eval-hub (hard-blocked from fleet-unified-hub-live)",
+        "instance_initiated_shutdown_behavior=terminate",
+        "10-minute /etc/cron.d/fleet-spot-idle-stop hardware kill-switch",
+        "Zero writes or pushes to your-org/your-repo",
+    ]
+    return plan
+
+
+def _update_rd_state(*, last_scout: dict[str, Any] | None = None, last_bench: dict[str, Any] | None = None) -> dict[str, Any]:
+    lab = get_lab_dir()
+    st_path = lab / "rd-state.json"
+    st = read_json_safe(st_path, {})
+    if not isinstance(st, dict):
+        st = {}
+    st["updated_at"] = utc_now()
+    if last_scout is not None:
+        st["last_scout_at"] = last_scout["updated_at"]
+        st["approved_candidates"] = last_scout["approved_count"]
+        st["rejected_vaporware"] = last_scout["rejected_count"]
+        st["top_candidates"] = [
+            {
+                "title": c.get("title"),
+                "source": c.get("source"),
+                "bottleneck": c.get("bottleneck"),
+                "score": (c.get("grill") or {}).get("score"),
+                "license": c.get("license"),
+                "url": c.get("url"),
+            }
+            for c in (last_scout.get("approved") or [])[:5]
+        ]
+    if last_bench is not None:
+        st["total_benchmarks"] = int(st.get("total_benchmarks") or 0) + 1
+        st["last_bench"] = {
+            "exp_id": last_bench["exp_id"],
+            "shot_id": last_bench["shot_id"],
+            "exp_name": last_bench["exp_name"],
+            "beats_current_fleet": last_bench["beats_current_fleet"],
+            "outside_psnr_db": last_bench["candidate_metrics"]["outside_mask"]["psnr_db"],
+            "board_png": last_bench["board_png"],
+            "win_reasons": last_bench["win_reasons"],
+        }
+    winners = read_json_safe(lab / "winners.json", [])
+    st["winners_count"] = len(winners) if isinstance(winners, list) else 0
+    write_json_atomic(st_path, st)
+    return st
+
+
+def get_status() -> dict[str, Any]:
+    lab = get_lab_dir()
+    st = read_json_safe(lab / "rd-state.json", {})
+    winners = read_json_safe(lab / "winners.json", [])
+    return {
+        "quarantine_dir": str(lab),
+        "repo_untouched": True,
+        "approved_candidates": int(st.get("approved_candidates") or 0),
+        "rejected_vaporware": int(st.get("rejected_vaporware") or 0),
+        "total_benchmarks": int(st.get("total_benchmarks") or 0),
+        "winners_count": len(winners) if isinstance(winners, list) else 0,
+        "last_scout_at": st.get("last_scout_at") or "never",
+        "top_candidates": st.get("top_candidates") or [],
+        "last_bench": st.get("last_bench"),
+        "latest_winners": (winners[-3:] if isinstance(winners, list) else []),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin Quarantined 4K R&D Paper/Model Scout & GPU Test-Stand.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_sc = sub.add_parser("scout", help="Search arXiv + HuggingFace + GitHub for bottleneck fixes and grill them")
+    p_sc.add_argument("--topic", default="all", choices=("all", *BOTTLENECK_TOPICS.keys()))
+    p_sc.add_argument("--limit", type=int, default=3, help="Max candidates per topic")
+    p_sc.add_argument("--no-grill", action="store_true", help="Skip LLM griller (fast deterministic weight check only)")
+    p_sc.add_argument("--json", action="store_true")
+
+    p_bn = sub.add_parser("bench", help="Run isolated 4K Before vs Current Fleet vs Candidate benchmark + 400% zoom board")
+    p_bn.add_argument("--shot", required=True, choices=sorted(SHOT_CATALOG.keys()))
+    p_bn.add_argument("--name", required=True, help="Short experiment slug")
+    p_bn.add_argument("--candidate-video", required=True, help="Path to candidate rendered MP4")
+    p_bn.add_argument("--wrap-roi-lock", action="store_true", help="Composite candidate through Stage-5 4K ROI alpha lock")
+    p_bn.add_argument("--license", default="acquirable-or-open")
+    p_bn.add_argument("--notes", default="")
+    p_bn.add_argument("--json", action="store_true")
+
+    p_sp = sub.add_parser("spot-plan", help="Generate isolated auto-terminating Spot Blackwell g7e.4xlarge test-stand spec")
+    p_sp.add_argument("--name", required=True)
+    p_sp.add_argument("--max-minutes", type=int, default=15)
+
+    p_st = sub.add_parser("status", help="Show quarantined R&D Test-Stand status & verified winners")
+    p_st.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "status":
+        st = get_status()
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(f"=== JATIN QUARANTINED 4K R&D TEST-STAND ({st['quarantine_dir']}) ===")
+            print(
+                f"Candidates Approved : {st['approved_candidates']} | Vaporware Rejected: {st['rejected_vaporware']} | "
+                f"4K Benchmarks: {st['total_benchmarks']} | Verified Winners: {st['winners_count']}"
+            )
+            for c in st["top_candidates"]:
+                print(f"  - [{c['bottleneck']}] {c['title']} ({c['source']}, score={c['score']}, license={c['license']})")
+            if st["last_bench"]:
+                lb = st["last_bench"]
+                verdict = "WINNER (BEATS LIVE FLEET)" if lb["beats_current_fleet"] else "HELD IN SANDBOX (did not beat live Fleet)"
+                print(f"Latest 4K Bench     : {lb['exp_id']} -> {verdict} (outside PSNR={lb['outside_psnr_db']} dB)")
+                print(f"400% Zoom Proof PNG : {lb['board_png']}")
+        return 0
+
+    if args.cmd == "scout":
+        res = scout_candidates(topic=args.topic, limit_per_topic=max(1, min(8, args.limit)), run_grill=not args.no_grill)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(
+                f"Scouted {res['discovered_count']} papers/models -> "
+                f"{res['approved_count']} APPROVED by First-Principles Griller, {res['rejected_count']} REJECTED."
+            )
+            for c in res["approved"]:
+                g = c.get("grill") or {}
+                print(f"  + [{c['bottleneck']}] {c['title']} (score={g.get('score')}, license={c.get('license')}) -> {c['url']}")
+                if g.get("critique"):
+                    print(f"      Why: {clean_str(g['critique'], 160)}")
+        return 0
+
+    if args.cmd == "bench":
+        res = run_before_after_benchmark(
+            shot_id=args.shot,
+            exp_name=args.name,
+            candidate_video=Path(args.candidate_video).resolve(),
+            wrap_roi_lock=args.wrap_roi_lock,
+            license_tag=args.license,
+            notes=args.notes,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            tag = "WINNER - BEATS CURRENT FLEET!" if res["beats_current_fleet"] else "SANDBOXED (silence rule: does not beat current Fleet yet)"
+            print(f"=== 4K R&D TEST-STAND RESULT: {tag} ===")
+            print(f"Experiment : {res['exp_id']} ({res['shot_label']})")
+            print(f"4K Locks   : {res['candidate_metrics']['locks']}")
+            print(f"Outside    : {res['candidate_metrics']['outside_mask']}")
+            print(f"SpecularP98: {res['specular_roi_p98']}")
+            if res["win_reasons"]:
+                print(f"Why It Won : {'; '.join(res['win_reasons'])}")
+            print(f"Proof PNG  : {res['board_png']}")
+        return 0
+
+    if args.cmd == "spot-plan":
+        plan = build_quarantined_spot_gpu_plan(args.name, max_runtime_min=args.max_minutes)
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

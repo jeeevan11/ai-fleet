@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Permanent `@reboot` & Hourly SpaceX Anti-Bloat Self-Healer (`jatin-hygiene`).
+
+Runs automatically on VM boot (`@reboot`) and every hour (`15 * * * *`) to ensure:
+1. All isolated Antigravity (`~/.agy-profiles/*`) and Claude (`~/.claude-profiles/*`)
+   accounts permanently inherit `GEMINI.md` / `CLAUDE.md` SpaceX rules, the `spacex`
+   skill, and the automatic SpaceX Claude hook.
+2. Any re-injected non-engineering plugin skill bloat (e.g. Notion plugin updates
+   restoring semester/marketing skills) is swept automatically to the reversible archive.
+3. Oversized worker logs (`~/jatin-runs/*.log` > 10 MB) are trimmed atomically to their
+   last 4,000 lines, and stale Claude shell-snapshots (>3 days) are pruned.
+4. `jatin-spacex-guard xray` updates `~/jatin-runs/spacex-xray.json` so `jatin_daily_status.md`
+   always displays live Repo LOC, Dead-Code count, and Top Idiot-Index targets.
+5. On `--boot`, ensures `tmux =jatin-fleet`, refreshes `jatin-status`, and calls
+   `jatin-factory ensure` (respecting `FACTORY_PAUSED`).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path(os.environ.get("JATIN_REAL_HOME") or os.environ.get("HOME") or "/home/ubuntu")
+ARCHIVE = HOME / ".archive-bloat-2026-12-12"
+NOTION_BLOAT_SKILLS = (
+    "notion-build-my-engineering-wiki",
+    "notion-create-my-team-handbook",
+    "notion-database-designer",
+    "notion-meeting-prep",
+    "notion-organize-my-semester",
+    "notion-plan-marketing-campaigns",
+    "notion-set-up-my-project",
+    "notion-setup",
+    "notion-spec-to-implementation",
+    "notion-weekly-project-digest",
+)
+LEGACY_DEAD_SKILLS = (
+    "arena",
+    "blast-radius",
+    "cheap-scout",
+    "correct",
+    "handoff",
+    "fleet-mode",
+    "meditate",
+    "reflect",
+    "ruminate",
+    "sg-notion-sync",
+    "sg-pr",
+    "unslop",
+)
+MAX_LOG_BYTES = 10 * 1024 * 1024
+KEEP_LOG_LINES = 4000
+
+
+def _ensure_symlink(link_path: Path, target_path: Path) -> None:
+    if not target_path.exists():
+        return
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink():
+        if link_path.resolve() == target_path.resolve():
+            return
+        link_path.unlink()
+    elif link_path.exists():
+        return
+    link_path.symlink_to(target_path)
+
+
+def sync_all_profiles(home: Path = HOME) -> dict[str, int]:
+    """Propagate SpaceX rules, skills, and jatin-brain plugin across all agy and claude profiles."""
+    agy_synced = 0
+    claude_synced = 0
+    src_gemini_md = home / ".gemini" / "GEMINI.md"
+    src_spacex_agy = home / ".gemini" / "config" / "skills" / "spacex"
+    src_fleet_agy = home / ".gemini" / "config" / "skills" / "ai-fleet"
+    src_brain_plugin = home / ".gemini" / "config" / "plugins" / "jatin-brain"
+    src_claude_md = home / ".claude" / "CLAUDE.md"
+    src_spacex_claude = home / ".claude" / "skills" / "spacex"
+
+    # Keep ~/.claude/skills/ai-fleet synced with ~/.gemini/config/skills/ai-fleet
+    _ensure_symlink(home / ".claude" / "skills" / "ai-fleet", src_fleet_agy)
+
+    agy_root = home / ".agy-profiles"
+    if agy_root.is_dir():
+        for prof in sorted(agy_root.iterdir()):
+            if not prof.is_dir() or prof.is_symlink():
+                continue
+            _ensure_symlink(prof / ".gemini" / "GEMINI.md", src_gemini_md)
+            skills_dir = prof / ".gemini" / "config" / "skills"
+            if not skills_dir.is_symlink():
+                _ensure_symlink(skills_dir / "spacex", src_spacex_agy)
+                _ensure_symlink(skills_dir / "ai-fleet", src_fleet_agy)
+            plugins_dir = prof / ".gemini" / "config" / "plugins"
+            if not plugins_dir.is_symlink():
+                _ensure_symlink(plugins_dir / "jatin-brain", src_brain_plugin)
+            agy_synced += 1
+
+    claude_root = home / ".claude-profiles"
+    if claude_root.is_dir():
+        for prof in sorted(claude_root.iterdir()):
+            if not prof.is_dir() or prof.is_symlink():
+                continue
+            _ensure_symlink(prof / "CLAUDE.md", src_claude_md)
+            c_skills_dir = prof / "skills"
+            if not c_skills_dir.is_symlink():
+                _ensure_symlink(c_skills_dir / "spacex", src_spacex_claude)
+                _ensure_symlink(c_skills_dir / "ai-fleet", src_fleet_agy)
+            claude_synced += 1
+
+    return {"agy_profiles": agy_synced, "claude_profiles": claude_synced}
+
+
+def sweep_skill_bloat(home: Path = HOME) -> int:
+    """Move any re-injected dead/non-engineering skills out of active discovery."""
+    moved = 0
+    (ARCHIVE / "notion-skills").mkdir(parents=True, exist_ok=True)
+    (ARCHIVE / "gemini-skills").mkdir(parents=True, exist_ok=True)
+    (ARCHIVE / "claude-skills").mkdir(parents=True, exist_ok=True)
+
+    notion_dir = home / ".gemini" / "config" / "plugins" / "notion" / "skills"
+    if notion_dir.is_dir():
+        for name in NOTION_BLOAT_SKILLS:
+            src = notion_dir / name
+            if src.is_dir():
+                dst = ARCHIVE / "notion-skills" / name
+                if dst.exists():
+                    shutil.rmtree(dst, ignore_errors=True)
+                shutil.move(str(src), str(dst))
+                moved += 1
+
+    for base_dir, bucket in (
+        (home / ".gemini" / "config" / "skills", "gemini-skills"),
+        (home / ".claude" / "skills", "claude-skills"),
+    ):
+        if base_dir.is_dir():
+            for name in LEGACY_DEAD_SKILLS:
+                src = base_dir / name
+                if src.is_dir():
+                    dst = ARCHIVE / bucket / name
+                    if dst.exists():
+                        shutil.rmtree(dst, ignore_errors=True)
+                    shutil.move(str(src), str(dst))
+                    moved += 1
+    return moved
+
+
+def trim_logs_and_snapshots(home: Path = HOME) -> dict[str, int]:
+    """Keep ~/jatin-runs/*.log bounded and prune old Claude shell snapshots."""
+    trimmed = 0
+    runs_dir = home / "jatin-runs"
+    if runs_dir.is_dir():
+        for log_p in runs_dir.glob("*.log"):
+            if log_p.is_symlink() or not log_p.is_file():
+                continue
+            try:
+                if log_p.stat().st_size <= MAX_LOG_BYTES:
+                    continue
+                tail_lines = log_p.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP_LOG_LINES:]
+                with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", dir=str(runs_dir), prefix=f".{log_p.name}.", suffix=".tmp", delete=False
+                ) as tf:
+                    tf.write("\n".join(tail_lines) + "\n")
+                    tmp = Path(tf.name)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, log_p)
+                trimmed += 1
+            except OSError:
+                continue
+
+    snaps_pruned = 0
+    snaps_dir = home / ".claude" / "shell-snapshots"
+    cutoff = time.time() - 3 * 86400
+    if snaps_dir.is_dir():
+        for sp in snaps_dir.iterdir():
+            if sp.is_file() and not sp.is_symlink():
+                try:
+                    if sp.stat().st_mtime < cutoff:
+                        sp.unlink()
+                        snaps_pruned += 1
+                except OSError:
+                    continue
+    return {"logs_trimmed": trimmed, "snapshots_pruned": snaps_pruned}
+
+
+def refresh_xray_snapshot(home: Path = HOME) -> bool:
+    guard_bin = Path("/home/ubuntu/bin/jatin-spacex-guard")
+    repo = home / "github-repos" / "your-repo"
+    runs_dir = home / "jatin-runs"
+    if not guard_bin.is_file() or not repo.is_dir():
+        return False
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        p = subprocess.run(
+            [sys.executable, str(guard_bin), "xray", "--repo", str(repo)],
+            capture_output=True,
+            text=True,
+            timeout=35.0,
+            check=False,
+        )
+        if p.returncode != 0 or not p.stdout.strip():
+            return False
+        out_path = runs_dir / "spacex-xray.json"
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=str(runs_dir), prefix=".spacex-xray.", suffix=".tmp", delete=False
+        ) as tf:
+            tf.write(p.stdout)
+            tmp = Path(tf.name)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out_path)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def boot_recover() -> None:
+    env = os.environ.copy()
+    env["PATH"] = f"/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    factory_bin = Path("/home/ubuntu/bin/jatin-factory")
+    status_bin = Path("/home/ubuntu/bin/jatin-status")
+    if factory_bin.is_file():
+        subprocess.run([str(factory_bin), "ensure", "--interval", "60"], env=env, timeout=25.0, check=False)
+    if status_bin.is_file():
+        subprocess.run([str(status_bin), "--quiet"], env=env, timeout=35.0, check=False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Permanent SpaceX anti-bloat & reboot self-healer.")
+    ap.add_argument("--boot", action="store_true", help="Also run @reboot tmux/factory/status recovery")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args(argv)
+
+    prof = sync_all_profiles()
+    swept = sweep_skill_bloat()
+    logs = trim_logs_and_snapshots()
+    xray_ok = refresh_xray_snapshot()
+    brain_bin = Path("/home/ubuntu/bin/jatin-brain")
+    if brain_bin.is_file():
+        subprocess.run([sys.executable, str(brain_bin), "brief"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15.0, check=False)
+    if args.boot:
+        boot_recover()
+
+    if not args.quiet:
+        print(
+            f"jatin-hygiene: profiles={prof} bloat_swept={swept} "
+            f"logs={logs} xray_cached={xray_ok} boot={args.boot}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

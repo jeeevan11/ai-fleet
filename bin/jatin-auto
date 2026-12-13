@@ -1,0 +1,935 @@
+#!/usr/bin/env python3
+"""Jatin's Usage-Aware Smart AI Router (`jatin-auto`).
+
+Inspects live quotas and active worker counts across ALL connected Claude Code
+and Antigravity CLI (agy) accounts, then automatically picks the optimal:
+  - Engine (claude vs agy vs Antigravity Desktop /swarm or run_workflow)
+  - Account profile (protecting low-quota accounts <15% weekly or 5h remaining)
+  - Model (sonnet / opus OR gemini-4-neon-{medium,high,xhigh} / Orchestrator)
+  - Thinking effort level (medium / high / xhigh)
+  - Cross-engine verification (author != verifier on verify)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable
+
+
+def _safe_home() -> Path:
+    try:
+        return Path.home()
+    except RuntimeError:
+        return Path("/home/ubuntu")
+
+
+HOME = _safe_home()
+LOG_DIR = HOME / "jatin-runs"
+CLAUDE_PROFILES = HOME / ".claude-profiles"
+AGY_PROFILES = HOME / ".agy-profiles"
+AGY_BIN = str(HOME / ".local" / "bin" / "agy")
+DISPATCH_BIN = "/home/ubuntu/bin/jatin-dispatch"
+AGY_DISPATCH_BIN = "/home/ubuntu/bin/jatin-agy-dispatch"
+
+AGY_MIN_HEALTHY_PCT = 15
+CLAUDE_MAX_PREFERRED_ACTIVE = 2
+DEFAULT_CACHE_TTL_S = 300
+MAX_CACHE_TTL_S = 86400
+MAX_CLOCK_SKEW_S = 5
+MAX_CACHE_BYTES = 65536
+
+VALID_KINDS = ("scout", "standard", "hard", "verify", "visual", "fanout")
+VALID_BUILT_BY = ("", "claude", "agy")
+
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ACTIVE_RE = re.compile(r"\bactive=(\d+)\b")
+_WEEKLY_TOKEN_RE = re.compile(r"\bweekly=([^\s|,;()\[\]{}'\"]+)", re.IGNORECASE)
+_FIVEH_TOKEN_RE = re.compile(r"\b(?:5h|fiveh|five_h)=([^\s|,;()\[\]{}'\"]+)", re.IGNORECASE)
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_PCT_TOKEN_RE = re.compile(r"^(\d+(?:\.\d+)?)%?$")
+_WEEKLY_USAGE_RE = re.compile(
+    r"weekly\s+limit\s+remaining[^%|\nA-Za-z]*?(?<!\d)(-?\d+(?:\.\d+)?)%",
+    re.IGNORECASE,
+)
+_FIVEH_USAGE_RE = re.compile(
+    r"(?:five[\s-]*hour|5[\s-]*hour|5h)\s+limit\s+remaining[^%|\nA-Za-z]*?(?<!\d)(-?\d+(?:\.\d+)?)%",
+    re.IGNORECASE,
+)
+_UNKNOWN_TOKENS = frozenset({"none", "none%", "n/a", "na", "?", "unknown", "null", "-"})
+
+
+class NoRouteError(RuntimeError):
+    """Raised when no usable engine/profile can satisfy a routing request."""
+
+
+def _sanitize_text(text: str) -> str:
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _dispatch_bin() -> str:
+    return os.environ.get("JATIN_DISPATCH_BIN") or DISPATCH_BIN
+
+
+def _agy_dispatch_bin() -> str:
+    return os.environ.get("JATIN_AGY_DISPATCH_BIN") or AGY_DISPATCH_BIN
+
+
+def _agy_bin() -> str:
+    return os.environ.get("JATIN_AGY_BIN") or AGY_BIN
+
+
+def _log_dir() -> Path:
+    return Path(os.environ["JATIN_LOG_DIR"]) if os.environ.get("JATIN_LOG_DIR") else LOG_DIR
+
+
+def _agy_profiles_dir() -> Path:
+    return Path(os.environ["JATIN_AGY_PROFILES"]) if os.environ.get("JATIN_AGY_PROFILES") else AGY_PROFILES
+
+
+def _cache_ttl_s() -> int:
+    raw = os.environ.get("JATIN_QUOTA_CACHE_TTL")
+    if not raw:
+        return DEFAULT_CACHE_TTL_S
+    try:
+        return min(max(0, int(raw)), MAX_CACHE_TTL_S)
+    except ValueError:
+        return DEFAULT_CACHE_TTL_S
+
+
+def _safe_cache_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).replace("..", "_").strip(".")
+    base = cleaned or "unknown"
+    if base != name:
+        digest = hashlib.sha256(name.encode("utf-8", errors="surrogatepass")).hexdigest()[:8]
+        return f"{base}_{digest}"
+    return base
+
+
+def _is_valid_profile_name(name: str) -> bool:
+    return bool(name and ".." not in name and not name.endswith(".") and _PROFILE_RE.match(name))
+
+
+def _looks_like_path(token: str) -> bool:
+    if not token or "\x00" in token:
+        return False
+    return token.startswith("/") or token == "~" or token.startswith("~/")
+
+
+def _float_to_pct(fv: float) -> int | None:
+    if not math.isfinite(fv) or fv < 0.0 or fv > 100.0:
+        return None
+    if fv == 0.0:
+        return 0
+    if fv < 1.0:
+        return 1
+    return int(fv)
+
+
+def _parse_pct(val: object) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if 0 <= val <= 100 else None
+    if isinstance(val, float):
+        return _float_to_pct(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s or s in _UNKNOWN_TOKENS:
+            return None
+        if s.startswith("-"):
+            return None
+        m = _PCT_TOKEN_RE.match(s)
+        if not m:
+            return None
+        try:
+            fv = float(m.group(1))
+        except ValueError:
+            return None
+        return _float_to_pct(fv)
+    return None
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def run_cmd(cmd: list[str], env: dict[str, str] | None = None, timeout: float = 20) -> tuple[int, str, str]:
+    """Run a subprocess in its own process group, reaping grandchildren on timeout."""
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        out_b, err_b = proc.communicate(timeout=timeout)
+        return (
+            proc.returncode,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+        )
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            _kill_process_group(proc.pid)
+            try:
+                proc.communicate(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+        return 124, "", f"Command timed out after {timeout}s: {_sanitize_text(cmd[0])}"
+    except FileNotFoundError:
+        return 127, "", f"Command not found: {_sanitize_text(cmd[0])}"
+    except PermissionError:
+        return 126, "", f"Permission denied: {_sanitize_text(cmd[0])}"
+    except (OSError, ValueError) as exc:
+        return 1, "", _sanitize_text(str(exc))
+
+
+def run(cmd: list[str], env: dict[str, str] | None = None, timeout: float = 20) -> tuple[int, str]:
+    rc, stdout, stderr = run_cmd(cmd, env=env, timeout=timeout)
+    if stdout and stderr:
+        return rc, f"{stdout.rstrip()}\n{stderr.lstrip()}".strip()
+    return rc, (stdout or stderr).strip()
+
+
+def _strip_bullet(line: str) -> str:
+    return re.sub(r"^\s*-\s*", "", line, count=1).strip()
+
+
+def parse_claude_profiles(stdout: str) -> list[dict]:
+    """Parse `jatin-dispatch --list-profiles` stdout into structured live profiles."""
+    res: list[dict] = []
+    seen: set[str] = set()
+    for raw_ln in stdout.splitlines():
+        if not raw_ln.strip():
+            continue
+        body = _strip_bullet(raw_ln)
+        parts = [p.strip() for p in body.split("|")]
+        while len(parts) > 2 and parts[-1] == "":
+            parts.pop()
+        if len(parts) < 2:
+            continue
+        name = parts[0]
+        state = parts[1].upper()
+        if state != "LIVE" or not _is_valid_profile_name(name) or name in seen:
+            continue
+        seen.add(name)
+
+        has_path = len(parts) >= 3 and _looks_like_path(parts[-1])
+        non_path = parts[2:-1] if has_path else parts[2:]
+        active = 0
+        if non_path:
+            m = _ACTIVE_RE.search(non_path[0]) or _ACTIVE_RE.search(" ".join(non_path))
+            if m:
+                active = int(m.group(1))
+
+        info_parts = parts[3:-1] if has_path else parts[3:]
+        info = " | ".join(p for p in info_parts if p)
+
+        res.append({"engine": "claude", "profile": name, "active": active, "info": info})
+    return res
+
+
+def list_live_claude() -> list[dict]:
+    rc, stdout, _ = run_cmd([_dispatch_bin(), "--list-profiles"])
+    if rc != 0:
+        return []
+    return parse_claude_profiles(stdout)
+
+
+def parse_agy_usage_output(output: str) -> tuple[int | None, int | None]:
+    """Parse Gemini weekly and 5-hour remaining percentages from `agy -p /usage`."""
+    clean = _ANSI_RE.sub("", output)
+    weekly: int | None = None
+    fiveh: int | None = None
+    for ln in clean.splitlines():
+        if "gemini models" not in ln.lower():
+            continue
+        wm = _WEEKLY_USAGE_RE.search(ln)
+        if wm:
+            weekly = _parse_pct(wm.group(1))
+        fm = _FIVEH_USAGE_RE.search(ln)
+        if fm:
+            fiveh = _parse_pct(fm.group(1))
+    return weekly, fiveh
+
+
+def _read_fresh_agy_cache(name: str, max_age_s: int | None = None) -> tuple[bool, int | None, int | None]:
+    """Return (hit, weekly_pct, fiveh_pct) from local quota cache without following symlinks."""
+    ttl = _cache_ttl_s() if max_age_s is None else min(max(0, max_age_s), MAX_CACHE_TTL_S)
+    cache = _log_dir() / f".agy-quota-{_safe_cache_name(name)}.json"
+    fd: int | None = None
+    try:
+        lst = os.lstat(cache)
+        if not stat.S_ISREG(lst.st_mode) or lst.st_size > MAX_CACHE_BYTES:
+            return False, None, None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(cache), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > MAX_CACHE_BYTES:
+            return False, None, None
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            raw = fh.read(MAX_CACHE_BYTES + 1)
+        if len(raw) > MAX_CACHE_BYTES:
+            return False, None, None
+        d = json.loads(raw.decode("utf-8"))
+        if not isinstance(d, dict):
+            return False, None, None
+        ts = d.get("ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+            return False, None, None
+        age = time.time() - float(ts)
+        if age < -MAX_CLOCK_SKEW_S or age >= ttl:
+            return False, None, None
+        return True, _parse_pct(d.get("weekly_pct")), _parse_pct(d.get("fiveh_pct"))
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return False, None, None
+
+
+def _write_agy_cache_atomic(name: str, weekly: int | None, fiveh: int | None, ok: bool) -> None:
+    ldir = _log_dir()
+    cache = ldir / f".agy-quota-{_safe_cache_name(name)}.json"
+    tmp_path: str | None = None
+    try:
+        ldir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {"ts": time.time(), "weekly_pct": weekly, "fiveh_pct": fiveh, "ok": bool(ok)}
+        )
+        fd, tmp_path = tempfile.mkstemp(prefix=".agy-quota-", suffix=".tmp", dir=str(ldir))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, cache)
+        tmp_path = None
+    except Exception:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def get_agy_quota(name: str, pdir: Path, max_age_s: int | None = None) -> tuple[int | None, int | None]:
+    """Fetch Gemini weekly/5h remaining % using fresh local cache first (never double-calling)."""
+    hit, cached_w, cached_f = _read_fresh_agy_cache(name, max_age_s=max_age_s)
+    if hit:
+        return cached_w, cached_f
+
+    if not pdir or not str(pdir).strip() or not pdir.is_dir():
+        return None, None
+
+    env = os.environ.copy()
+    env["HOME"] = str(pdir)
+    rc, stdout, stderr = run_cmd([_agy_bin(), "-p", "/usage", "--print-timeout", "15s"], env=env, timeout=20)
+    if rc == 0:
+        combined = f"{stdout}\n{stderr}" if stderr else stdout
+        w, f = parse_agy_usage_output(combined)
+    else:
+        w, f = None, None
+    _write_agy_cache_atomic(name, w, f, ok=(rc == 0 and w is not None))
+    return w, f
+
+
+def _clean_inline_token(raw: str) -> str:
+    stripped = raw.rstrip(".,;:")
+    return stripped if stripped else raw
+
+
+def _parse_inline_quotas(text: str) -> tuple[bool, int | None, bool, int | None]:
+    """Extract inline weekly=X% and 5h=Y% tokens from `--list-profiles` output."""
+    wm = _WEEKLY_TOKEN_RE.search(text)
+    fm = _FIVEH_TOKEN_RE.search(text)
+    has_w = wm is not None
+    has_f = fm is not None
+    w = _parse_pct(_clean_inline_token(wm.group(1))) if wm else None
+    f = _parse_pct(_clean_inline_token(fm.group(1))) if fm else None
+    return has_w, w, has_f, f
+
+
+def parse_agy_profiles(
+    stdout: str,
+    *,
+    fetch_quota: Callable[[str, Path], tuple[int | None, int | None]] | None = None,
+) -> list[dict]:
+    """Parse `jatin-agy-dispatch --list-profiles` stdout without redundant `agy` calls."""
+    quota_fn = get_agy_quota if fetch_quota is None else fetch_quota
+    res: list[dict] = []
+    seen: set[str] = set()
+    for raw_ln in stdout.splitlines():
+        if not raw_ln.strip():
+            continue
+        body = _strip_bullet(raw_ln)
+        parts = [p.strip() for p in body.split("|")]
+        while len(parts) > 2 and parts[-1] == "":
+            parts.pop()
+        if len(parts) < 2:
+            continue
+        name = parts[0]
+        state = parts[1].upper()
+        if state != "LIVE" or not _is_valid_profile_name(name) or name in seen:
+            continue
+        seen.add(name)
+
+        has_path = len(parts) >= 3 and _looks_like_path(parts[-1])
+        pdir = Path(parts[-1]).expanduser() if has_path else (_agy_profiles_dir() / name)
+        non_path = parts[2:-1] if has_path else parts[2:]
+        info_parts = parts[3:-1] if has_path else parts[3:]
+        info = " | ".join(p for p in info_parts if p)
+
+        active = 0
+        if non_path:
+            m = _ACTIVE_RE.search(non_path[0]) or _ACTIVE_RE.search(" ".join(non_path))
+            if m:
+                active = int(m.group(1))
+
+        quota_scan_text = " ".join(non_path)
+        has_w, weekly, has_f, fiveh = _parse_inline_quotas(quota_scan_text)
+
+        if has_w or has_f:
+            # Inline quota tokens were already printed by jatin-agy-dispatch; never double-call agy.
+            if not has_w or not has_f:
+                hit, cw, cf = _read_fresh_agy_cache(name)
+                if hit:
+                    if not has_w:
+                        weekly = cw
+                    if not has_f:
+                        fiveh = cf
+        else:
+            weekly, fiveh = quota_fn(name, pdir)
+
+        res.append(
+            {
+                "engine": "agy",
+                "profile": name,
+                "active": active,
+                "weekly_pct": _parse_pct(weekly),
+                "fiveh_pct": _parse_pct(fiveh),
+                "info": info,
+            }
+        )
+    return res
+
+
+def list_live_agy() -> list[dict]:
+    rc, stdout, _ = run_cmd([_agy_dispatch_bin(), "--list-profiles"])
+    if rc != 0:
+        return []
+    return parse_agy_profiles(stdout)
+
+
+def _normalize_active(val: object) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return 0
+        try:
+            return min(max(0, int(val)), 1_000_000_000)
+        except (ValueError, OverflowError):
+            return 0
+    try:
+        iv = int(val)  # type: ignore[arg-type]
+        return min(max(0, iv), 1_000_000_000)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _normalize_claude(item: object) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    raw_prof = item.get("profile")
+    if not isinstance(raw_prof, str):
+        return None
+    prof = raw_prof.strip()
+    if not _is_valid_profile_name(prof):
+        return None
+    return {
+        "engine": "claude",
+        "profile": prof,
+        "active": _normalize_active(item.get("active", 0)),
+        "info": _sanitize_text(str(item.get("info", ""))),
+    }
+
+
+def _normalize_agy(item: object) -> dict | None:
+    if not isinstance(item, dict):
+        return None
+    raw_prof = item.get("profile")
+    if not isinstance(raw_prof, str):
+        return None
+    prof = raw_prof.strip()
+    if not _is_valid_profile_name(prof):
+        return None
+    return {
+        "engine": "agy",
+        "profile": prof,
+        "active": _normalize_active(item.get("active", 0)),
+        "weekly_pct": _parse_pct(item.get("weekly_pct")),
+        "fiveh_pct": _parse_pct(item.get("fiveh_pct")),
+        "info": _sanitize_text(str(item.get("info", ""))),
+    }
+
+
+def _dedup_profiles(items: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for it in items:
+        p = it["profile"]
+        if p not in seen:
+            seen.add(p)
+            out.append(it)
+    return out
+
+
+def _is_agy_healthy(a: dict) -> bool:
+    w = a["weekly_pct"]
+    f = a["fiveh_pct"]
+    return w is not None and f is not None and w >= AGY_MIN_HEALTHY_PCT and f >= AGY_MIN_HEALTHY_PCT
+
+
+def _is_agy_exhausted(a: dict) -> bool:
+    return a["weekly_pct"] == 0 or a["fiveh_pct"] == 0
+
+
+def _fmt_pct(val: int | None) -> str:
+    return f"{val}%" if val is not None else "unknown"
+
+
+def _fmt_agy_quota(a: dict) -> str:
+    return f"weekly={_fmt_pct(a['weekly_pct'])}, 5h={_fmt_pct(a['fiveh_pct'])}"
+
+
+def _describe_unavailable_agy(agys: list[dict]) -> str:
+    if not agys:
+        return "no live agy CLI profiles"
+    parts = [f"{a['profile']} ({_fmt_agy_quota(a)})" for a in agys]
+    if all(_is_agy_exhausted(a) for a in agys):
+        return f"agy CLI quota exhausted: {', '.join(parts)}"
+    if all(a["weekly_pct"] is None and a["fiveh_pct"] is None for a in agys):
+        return f"agy CLI quota unknown: {', '.join(parts)}"
+    return f"agy CLI quota protected (<{AGY_MIN_HEALTHY_PCT}% or unknown): {', '.join(parts)}"
+
+
+def _claude_route(kind: str, c: dict, reason: str) -> dict:
+    if kind == "scout":
+        return {
+            "engine": "claude",
+            "profile": c["profile"],
+            "model": "sonnet",
+            "fallback": "fable",
+            "effort": "medium",
+            "reason": reason,
+        }
+    effort = "high" if kind == "standard" else "xhigh"
+    return {
+        "engine": "claude",
+        "profile": c["profile"],
+        "model": "opus",
+        "fallback": "sonnet",
+        "effort": effort,
+        "reason": reason,
+    }
+
+
+def _agy_route(kind: str, a: dict, reason: str, *, degraded: bool = False, warning: str = "") -> dict:
+    specs = {
+        "scout": ("gemini-4-neon-medium", "medium", "plan"),
+        "standard": ("gemini-4-neon-high", "high", "accept-edits"),
+        "hard": ("gemini-4-neon-xhigh", "xhigh", "accept-edits"),
+        "verify": ("gemini-4-neon-xhigh", "xhigh", "plan"),
+    }
+    model, effort, mode = specs[kind]
+    out: dict = {
+        "engine": "agy",
+        "profile": a["profile"],
+        "model": model,
+        "effort": effort,
+        "mode": mode,
+        "reason": reason,
+    }
+    if degraded:
+        out["degraded"] = True
+        out["warning"] = warning
+    return out
+
+
+def _no_route_error(exhausted_agys: list[dict]) -> NoRouteError:
+    if exhausted_agys:
+        summary = ", ".join(f"{a['profile']} ({_fmt_agy_quota(a)})" for a in exhausted_agys)
+        return NoRouteError(
+            f"No usable profiles available: 0 live Claude profiles, and all live agy profiles are exhausted at 0% quota ({summary}). "
+            "Refresh Claude auth or wait for agy quota reset."
+        )
+    return NoRouteError(
+        "No live Claude or Antigravity CLI profiles available. "
+        "Run 'jatin-dispatch --list-profiles' or 'jatin-agy-dispatch --list-profiles' to check logins."
+    )
+
+
+def choose_route(
+    kind: str,
+    built_by: str = "",
+    *,
+    claudes: list[dict] | None = None,
+    agys: list[dict] | None = None,
+) -> dict:
+    """Choose the optimal engine, profile, model, effort, and mode for a task."""
+    kind_norm = _sanitize_text(str(kind or "")).strip().lower()
+    if kind_norm not in VALID_KINDS:
+        raise ValueError(f"Unsupported task kind '{_sanitize_text(str(kind))}'. Expected one of: {', '.join(VALID_KINDS)}")
+    built_norm = _sanitize_text(str(built_by or "")).strip().lower()
+    if built_norm not in VALID_BUILT_BY:
+        raise ValueError(f"Unsupported built_by '{_sanitize_text(str(built_by))}'. Expected one of: '', 'claude', 'agy'")
+
+    # Short-circuit Antigravity Desktop routes before invoking CLI profile discovery or quota checks
+    if kind_norm == "fanout":
+        return {
+            "engine": "antigravity-desktop",
+            "mode": "run_workflow (parallel flash scouts -> pro aggregate) or /swarm",
+            "model": "Orchestrator (Gemini 4 Neon planner + Gemini 4 Hydrogen executor)",
+            "effort": "high -> xhigh",
+            "reason": "Multi-file fan-out and aggregation is fastest and cleanest using Antigravity's native Python run_workflow or /swarm.",
+        }
+    if kind_norm == "visual":
+        return {
+            "engine": "antigravity-desktop",
+            "mode": "browser subagent (flash) + multimodal 400%-zoom inspection (xhigh)",
+            "model": "gemini-4-neon-xhigh",
+            "effort": "xhigh",
+            "reason": "Antigravity has native multimodal image/video inspection and browser automation.",
+        }
+
+    raw_claudes = list_live_claude() if claudes is None else claudes
+    raw_agys = list_live_agy() if agys is None else agys
+
+    norm_claudes = _dedup_profiles([c for c in (_normalize_claude(x) for x in raw_claudes) if c is not None])
+    norm_agys = _dedup_profiles([a for a in (_normalize_agy(x) for x in raw_agys) if a is not None])
+
+    sorted_claudes = sorted(
+        norm_claudes,
+        key=lambda x: (x["active"], 0 if x["profile"] == "default" else 1, x["profile"]),
+    )
+    healthy_agys = sorted(
+        (a for a in norm_agys if _is_agy_healthy(a)),
+        key=lambda x: (x["active"], -x["weekly_pct"], -x["fiveh_pct"], x["profile"]),
+    )
+    exhausted_agys = [a for a in norm_agys if _is_agy_exhausted(a)]
+    usable_degraded_agys = sorted(
+        (a for a in norm_agys if not _is_agy_healthy(a) and not _is_agy_exhausted(a)),
+        key=lambda x: (
+            x["active"],
+            0 if (x["weekly_pct"] is not None and x["fiveh_pct"] is not None) else (1 if x["weekly_pct"] is not None else 2),
+            -(x["weekly_pct"] if x["weekly_pct"] is not None else -1),
+            -(x["fiveh_pct"] if x["fiveh_pct"] is not None else -1),
+            x["profile"],
+        ),
+    )
+
+    def degraded_fallback() -> dict:
+        if usable_degraded_agys:
+            a = usable_degraded_agys[0]
+            qdesc = _fmt_agy_quota(a)
+            warn = (
+                f"Degraded fallback: 0 live Claude profiles and no healthy agy profiles "
+                f"(>={AGY_MIN_HEALTHY_PCT}% weekly & 5h); routing to agy:{a['profile']} ({qdesc})."
+            )
+            return _agy_route(
+                kind_norm,
+                a,
+                f"Degraded fallback on agy:{a['profile']} ({qdesc}; 0 live Claude profiles).",
+                degraded=True,
+                warning=warn,
+            )
+        raise _no_route_error(exhausted_agys)
+
+    # Cross-engine verification (author != verifier) - always frontier XHigh
+    if kind_norm == "verify":
+        if built_norm == "claude":
+            if healthy_agys:
+                a = healthy_agys[0]
+                return _agy_route(
+                    "verify",
+                    a,
+                    f"Cross-engine frontier verifier (Claude built -> agy:{a['profile']} Gemini 4 Neon XHigh verifies; {_fmt_agy_quota(a)}).",
+                )
+            if sorted_claudes:
+                c = sorted_claudes[0]
+                agy_note = _describe_unavailable_agy(norm_agys)
+                load_note = f"; Claude active={c['active']}" if c["active"] > CLAUDE_MAX_PREFERRED_ACTIVE else ""
+                return _claude_route(
+                    "verify",
+                    c,
+                    f"Fallback verifier ({agy_note}) -> frontier Opus XHigh in fresh isolated context on claude:{c['profile']}{load_note}.",
+                )
+            return degraded_fallback()
+
+        if built_norm == "agy":
+            if sorted_claudes:
+                c = sorted_claudes[0]
+                load_note = f" (note: active={c['active']})" if c["active"] > CLAUDE_MAX_PREFERRED_ACTIVE else ""
+                return _claude_route(
+                    "verify",
+                    c,
+                    f"Cross-engine frontier verifier (agy built -> claude:{c['profile']} Opus XHigh verifies{load_note}).",
+                )
+            if healthy_agys:
+                a = healthy_agys[0]
+                return _agy_route(
+                    "verify",
+                    a,
+                    f"No live Claude profiles for cross-engine verify -> fresh isolated Gemini 4 Neon XHigh verifier on agy:{a['profile']} ({_fmt_agy_quota(a)}).",
+                )
+            return degraded_fallback()
+
+        if sorted_claudes and (not healthy_agys or sorted_claudes[0]["active"] <= CLAUDE_MAX_PREFERRED_ACTIVE):
+            c = sorted_claudes[0]
+            agy_note = (
+                f"agy healthy ({healthy_agys[0]['profile']}: {_fmt_agy_quota(healthy_agys[0])})"
+                if healthy_agys
+                else _describe_unavailable_agy(norm_agys)
+            )
+            load_note = f", Claude active={c['active']}" if c["active"] > CLAUDE_MAX_PREFERRED_ACTIVE else ""
+            return _claude_route(
+                "verify",
+                c,
+                f"Frontier Opus XHigh verifier in fresh isolated context on claude:{c['profile']} ({agy_note}{load_note}).",
+            )
+        if healthy_agys:
+            a = healthy_agys[0]
+            why = (
+                f"Claude heavily loaded (min active={sorted_claudes[0]['active']})"
+                if sorted_claudes
+                else "0 live Claude profiles"
+            )
+            return _agy_route(
+                "verify",
+                a,
+                f"Frontier Gemini 4 Neon XHigh verifier on agy:{a['profile']} ({why}; {_fmt_agy_quota(a)}).",
+            )
+        return degraded_fallback()
+
+    # Standard load-balanced CLI routes: scout / standard / hard
+    if sorted_claudes and (not healthy_agys or sorted_claudes[0]["active"] <= CLAUDE_MAX_PREFERRED_ACTIVE):
+        c = sorted_claudes[0]
+        load_note = (
+            f"; Claude heavily loaded at active={c['active']} while {_describe_unavailable_agy(norm_agys)}"
+            if c["active"] > CLAUDE_MAX_PREFERRED_ACTIVE
+            else ""
+        )
+        if kind_norm == "scout":
+            reason = f"Sharp read-only scout on claude:{c['profile']} (Sonnet medium effort + clean context{load_note})."
+        elif kind_norm == "standard":
+            if load_note:
+                reason = f"Top-notch build on claude:{c['profile']} (Opus High + clean zero-bloat context{load_note})."
+            else:
+                agy_summary = (
+                    f"{healthy_agys[0]['profile']} {_fmt_agy_quota(healthy_agys[0])}"
+                    if healthy_agys
+                    else _describe_unavailable_agy(norm_agys)
+                )
+                reason = f"Top-notch build on claude:{c['profile']} (Opus High + clean zero-bloat context; {agy_summary})."
+        else:
+            reason = f"Maximum frontier reasoning on claude:{c['profile']} (Opus XHigh + clean context{load_note})."
+        return _claude_route(kind_norm, c, reason)
+
+    if healthy_agys:
+        a = healthy_agys[0]
+        why = (
+            f"offloaded from loaded Claude (min active={sorted_claudes[0]['active']})"
+            if sorted_claudes
+            else "0 live Claude profiles"
+        )
+        labels = {
+            "scout": ("Sharp read-only scout", "Gemini 4 Neon Medium"),
+            "standard": ("Top-notch build", "Gemini 4 Neon High"),
+            "hard": ("Maximum frontier reasoning", "Gemini 4 Neon XHigh"),
+        }
+        label, model_desc = labels[kind_norm]
+        return _agy_route(
+            kind_norm,
+            a,
+            f"{label} on agy:{a['profile']} ({model_desc}; {why}; {_fmt_agy_quota(a)}).",
+        )
+
+    return degraded_fallback()
+
+
+def _validate_run_args(slug: str, prompt: str) -> tuple[str, str]:
+    clean_slug = _sanitize_text(slug)
+    clean_prompt = _sanitize_text(prompt)
+    if "\x00" in clean_slug or "\x00" in clean_prompt:
+        raise ValueError("Slug and prompt must not contain NUL bytes.")
+    if not clean_slug.strip():
+        raise ValueError("Slug must not be empty or whitespace.")
+    if not clean_prompt.strip():
+        raise ValueError("Prompt must not be empty or whitespace.")
+    return clean_slug, clean_prompt
+
+
+def build_dispatch_cmd(decision: dict, slug: str, prompt: str) -> list[str] | None:
+    """Build the exact dispatcher command for a routing decision (None for Antigravity Desktop)."""
+    clean_slug, clean_prompt = _validate_run_args(slug, prompt)
+
+    engine = decision.get("engine")
+    if engine == "claude":
+        cmd = [
+            _dispatch_bin(),
+            "--profile", str(decision["profile"]),
+            "--model", str(decision["model"]),
+            "--effort", str(decision["effort"]),
+        ]
+        if decision.get("fallback"):
+            cmd += ["--fallback-model", str(decision["fallback"])]
+        return cmd + ["--", clean_slug, clean_prompt]
+
+    if engine == "agy":
+        return [
+            _agy_dispatch_bin(),
+            "--profile", str(decision["profile"]),
+            "--model", str(decision["model"]),
+            "--effort", str(decision["effort"]),
+            "--mode", str(decision.get("mode", "accept-edits")),
+            "--", clean_slug, clean_prompt,
+        ]
+
+    return None
+
+
+def _extract_run_flag(raw_argv: list[str]) -> tuple[list[str], tuple[str, str] | None]:
+    """Extract `--run SLUG PROMPT` verbatim so prompts starting with `-`/`--` work cleanly."""
+    rest: list[str] = []
+    run_pair: tuple[str, str] | None = None
+    i = 0
+    n = len(raw_argv)
+    while i < n:
+        tok = raw_argv[i]
+        if tok == "--":
+            rest.extend(raw_argv[i:])
+            break
+        if tok == "--built-by" and i + 1 < n:
+            rest.extend((tok, raw_argv[i + 1]))
+            i += 2
+            continue
+        if tok == "--run":
+            if i + 2 >= n:
+                raise ValueError("argument --run: expected 2 arguments (SLUG PROMPT)")
+            run_pair = (raw_argv[i + 1], raw_argv[i + 2])
+            i += 3
+            continue
+        rest.append(tok)
+        i += 1
+    return rest, run_pair
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Usage-aware smart AI router across Claude Code & Antigravity CLI.")
+    ap.add_argument("kind", choices=VALID_KINDS, help="Task type")
+    ap.add_argument("--built-by", choices=VALID_BUILT_BY, default="", help="Who built the code (for cross-engine verify)")
+    ap.add_argument("--run", nargs=2, metavar=("SLUG", "PROMPT"), help="Actually dispatch the chosen worker")
+    ap.add_argument("--dry-run", action="store_true", help="Show routing decision without launching")
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        filtered_argv, extracted_run = _extract_run_flag(raw_argv)
+    except ValueError as exc:
+        print(f"Error: {_sanitize_text(str(exc))}", file=sys.stderr)
+        return 2
+
+    sanitized_argv = [_sanitize_text(a) for a in filtered_argv]
+    args = ap.parse_args(sanitized_argv)
+    run_pair = extracted_run if extracted_run is not None else (tuple(args.run) if args.run else None)
+
+    clean_run: tuple[str, str] | None = None
+    if run_pair is not None:
+        try:
+            clean_run = _validate_run_args(run_pair[0], run_pair[1])
+        except ValueError as exc:
+            print(f"Error: {_sanitize_text(str(exc))}", file=sys.stderr)
+            return 2
+
+    try:
+        decision = choose_route(args.kind, built_by=args.built_by)
+    except (NoRouteError, ValueError) as exc:
+        print(f"Error: {_sanitize_text(str(exc))}", file=sys.stderr)
+        return 1
+
+    try:
+        if decision.get("degraded") and decision.get("warning"):
+            print(f"WARNING: {_sanitize_text(str(decision['warning']))}", file=sys.stderr, flush=True)
+        print(_sanitize_text(json.dumps(decision, indent=2)), flush=True)
+    except BrokenPipeError:
+        return 0
+
+    if clean_run is None:
+        return 0
+
+    slug, prompt = clean_run
+    try:
+        cmd = build_dispatch_cmd(decision, slug, prompt)
+    except ValueError as exc:
+        print(f"Error: {_sanitize_text(str(exc))}", file=sys.stderr)
+        return 2
+
+    if args.dry_run or cmd is None:
+        if cmd is not None:
+            print(f"[DRY-RUN] command: {_sanitize_text(shlex.join(cmd))}", file=sys.stderr)
+        else:
+            print(
+                f"Note: '{args.kind}' routes to Antigravity Desktop ({decision['mode']}); run it directly in Antigravity chat.",
+                file=sys.stderr,
+            )
+        return 0
+
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        rc = subprocess.call(cmd)
+    except FileNotFoundError:
+        print(f"Error: dispatcher not found: {_sanitize_text(cmd[0])}", file=sys.stderr)
+        return 127
+    except PermissionError:
+        print(f"Error: dispatcher not executable: {_sanitize_text(cmd[0])}", file=sys.stderr)
+        return 126
+    except OSError as exc:
+        print(f"Error: failed to execute {_sanitize_text(cmd[0])}: {_sanitize_text(str(exc))}", file=sys.stderr)
+        return 1
+
+    if rc < 0:
+        return 128 + abs(rc)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

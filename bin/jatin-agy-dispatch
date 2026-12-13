@@ -1,0 +1,1284 @@
+#!/usr/bin/env python3
+"""Multi-profile parallel Antigravity CLI (agy) orchestrator for Jatin (v4 hardened).
+
+Isolates each Google AI Ultra account cleanly under ~/.agy-profiles/<name>
+(via HOME isolation with symlinks for .ssh, .gitconfig, .aws, .config/gh,
+.config/fleet-tokens, .sg-harness, and .local) so unlimited Google Ultra
+accounts run side-by-side on dev-vm without touching the main
+~/.gemini session.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+GUARDRAILS = (
+    "Follow AGENTS.md, CODEOWNERS, and the Founder 3-Rule Filter (1. High ceiling for impact, 2. Craft we personally love, 3. Ruthlessly build and sell TODAY). "
+    "Keep changes small and simple (SpaceX 5-step, 1-in 1-out), zero em dashes, zero AI attribution, "
+    "run `/home/ubuntu/bin/jatin-spacex-guard check`, `preflight_gate.py pr`, local tests + `fast_lint.py`, "
+    "prove 0.0 outside-mask drift with visual proof for any visual/VFX change, "
+    "and never commit/push directly to main. "
+    "Walkie-Talkie: run `/home/ubuntu/bin/jatin-talk read` at start to avoid overlapping Jatin's other agents, "
+    "and report your finished result or blockers with `/home/ubuntu/bin/jatin-talk send --to all \"...\"`."
+)
+
+FORBIDDEN_SLUG_CHARS = set(";|&$`()<>\n\r\x00\\")
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+WEEKLY_USAGE_RE = re.compile(
+    r"weekly\s+limit\s+remaining[^%|\nA-Za-z]*?(?<![A-Za-z0-9_.])(-?\d+(?:\.\d+)?)%",
+    re.IGNORECASE,
+)
+FIVEH_USAGE_RE = re.compile(
+    r"(?:five[\s-]*hour|5[\s-]*hour|5h)\s+limit\s+remaining[^%|\nA-Za-z]*?(?<![A-Za-z0-9_.])(-?\d+(?:\.\d+)?)%",
+    re.IGNORECASE,
+)
+INTERPRETER_BINS = frozenset({"bash", "sh", "dash", "zsh", "python", "python3", "node", "env"})
+MAX_AGY_PROMPT_BYTES = 120_000
+
+
+def get_real_home() -> Path:
+    override = os.environ.get("JATIN_REAL_HOME", "").strip()
+    if override:
+        return Path(override)
+    return Path("/home/ubuntu")
+
+
+def get_repo() -> Path:
+    override = os.environ.get("JATIN_REPO", "").strip()
+    if override:
+        return Path(override)
+    return get_real_home() / "github-repos" / "your-repo"
+
+
+def get_wt_root() -> Path:
+    override = os.environ.get("JATIN_WT_ROOT", "").strip()
+    if override:
+        return Path(override)
+    return get_repo() / ".claude" / "worktrees"
+
+
+def get_log_dir() -> Path:
+    override = os.environ.get("JATIN_LOG_DIR", "").strip()
+    if override:
+        return Path(override)
+    return get_real_home() / "jatin-runs"
+
+
+def get_profiles_root() -> Path:
+    override = os.environ.get("JATIN_AGY_PROFILES", "").strip()
+    if override:
+        return Path(override)
+    return get_real_home() / ".agy-profiles"
+
+
+def get_agy_bin() -> str:
+    override = os.environ.get("JATIN_AGY_BIN", "").strip()
+    if override:
+        return override
+    default_bin = get_real_home() / ".local" / "bin" / "agy"
+    if default_bin.is_file() and os.access(default_bin, os.X_OK):
+        return str(default_bin)
+    found = shutil.which("agy")
+    if found:
+        return found
+    return str(default_bin)
+
+
+def get_talk_bin() -> str:
+    override = os.environ.get("JATIN_TALK_BIN", "").strip()
+    if override:
+        return override
+    return str(get_real_home() / "bin" / "jatin-talk")
+
+
+def get_wt_bin() -> str:
+    override = os.environ.get("JATIN_WT_BIN", "").strip()
+    if override:
+        return override
+    return str(get_real_home() / ".sg-harness" / "bin" / "wt.py")
+
+
+def get_tmux_bin() -> str:
+    override = os.environ.get("JATIN_TMUX_BIN", "").strip()
+    if override:
+        return override
+    return shutil.which("tmux") or "/usr/bin/tmux"
+
+
+def get_session() -> str:
+    sess = (os.environ.get("JATIN_TMUX_SESSION") or "jatin-fleet").strip()
+    if not sess or any(ch in sess for ch in (":", ".", "\n", "\r", "\x00")):
+        raise RuntimeError(f"Invalid tmux session name: {sess!r}")
+    return sess
+
+
+def get_quota_timeout_s() -> int:
+    raw = os.environ.get("JATIN_AGY_QUOTA_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return min(val, 120)
+        except ValueError:
+            pass
+    return 15
+
+
+def tmux_base_cmd() -> list[str]:
+    cmd = [get_tmux_bin()]
+    sock = os.environ.get("JATIN_TMUX_SOCKET", "").strip()
+    if sock:
+        if "\x00" in sock or "\n" in sock or "\r" in sock:
+            raise RuntimeError(f"Invalid tmux socket name: {sock!r}")
+        cmd += ["-L", sock]
+    return cmd
+
+
+def run_split(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = 30.0,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        return 127, "", f"Command not found: {cmd[0]}"
+    except PermissionError:
+        return 126, "", f"Permission denied: {cmd[0]}"
+    except OSError as exc:
+        return 1, "", f"OS error running {cmd[0]}: {exc}"
+
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+        return (
+            proc.returncode,
+            out_b.decode("utf-8", errors="replace").strip(),
+            err_b.decode("utf-8", errors="replace").strip(),
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=2.0)
+            except Exception:
+                pass
+        return 124, "", f"Timed out after {timeout}s running: {' '.join(cmd[:4])}"
+
+
+def run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = 30.0,
+) -> tuple[int, str]:
+    rc, stdout, stderr = run_split(cmd, cwd=cwd, env=env, timeout=timeout)
+    combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+    return rc, combined
+
+
+def sanitize_slug(raw: str, max_len: int = 32) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("Task name must be a string.")
+    if "\x00" in raw:
+        raise ValueError("Task name must not contain NUL bytes.")
+    if ".." in raw or raw.startswith("/") or "\\" in raw:
+        raise ValueError(f"Task name contains forbidden path traversal sequence: {raw!r}")
+    bad = [ch for ch in raw if ch in FORBIDDEN_SLUG_CHARS]
+    if bad:
+        raise ValueError(f"Task name contains forbidden shell metacharacter: {bad[0]!r}")
+    folded = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", folded.lower())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    if not cleaned:
+        raise ValueError("Task name must contain ASCII letters or digits.")
+    if len(cleaned) > max_len:
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:6]
+        prefix_len = max(1, max_len - 7)
+        prefix = cleaned[:prefix_len].rstrip("-")
+        return f"{prefix}-{digest}" if prefix else digest
+    return cleaned
+
+
+def sanitize_profile_name(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Profile name must be non-empty.")
+    if "\x00" in raw or ".." in raw or "/" in raw or "\\" in raw:
+        raise ValueError(f"Profile name contains forbidden path characters: {raw!r}")
+    bad = [ch for ch in raw if ch in FORBIDDEN_SLUG_CHARS]
+    if bad:
+        raise ValueError(f"Profile name contains forbidden shell metacharacter: {bad[0]!r}")
+    folded = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", folded.lower())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-_")
+    if len(cleaned) > 24:
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:6]
+        prefix = cleaned[:17].rstrip("-_")
+        cleaned = f"{prefix}-{digest}" if prefix else digest
+    if not cleaned or cleaned == "auto" or not PROFILE_NAME_RE.match(cleaned):
+        raise ValueError("Choose a profile name like 'personal' or 'work' (not 'auto').")
+    return cleaned
+
+
+def make_window_name(slug: str, prefix: str = "agy", max_slug_part: int = 17) -> str:
+    if len(slug) <= max_slug_part:
+        return f"{prefix}-{slug}"
+    digest = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:6]
+    head_len = max(1, max_slug_part - 7)
+    head = slug[:head_len].rstrip("-")
+    part = f"{head}-{digest}" if head else digest
+    return f"{prefix}-{part}"
+
+
+def sanitize_utf8(val: str) -> str:
+    return val.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def check_safe_regular_or_absent(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(f"Cannot inspect {label} path {path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"Refusing unsafe non-regular {label} path (symlink/FIFO/dir/device): {path}")
+
+
+def read_bounded_regular_file(path: Path, max_bytes: int = 65536) -> str | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def validate_prompt(prompt: str, max_bytes: int = MAX_AGY_PROMPT_BYTES) -> str:
+    if not isinstance(prompt, str):
+        raise ValueError("Prompt must be a non-empty string.")
+    clean = sanitize_utf8(prompt)
+    if not clean.strip():
+        raise ValueError("Prompt must be a non-empty string.")
+    if "\x00" in clean:
+        raise ValueError("Prompt must not contain NUL bytes.")
+    full_bytes = len(f"{clean}\n\nGuardrails: {GUARDRAILS}".encode("utf-8"))
+    if full_bytes > max_bytes:
+        raise ValueError(f"Prompt exceeds maximum argv byte limit ({full_bytes} > {max_bytes}).")
+    return clean
+
+
+def validate_single_line_arg(val: str, label: str) -> str:
+    clean = sanitize_utf8(val)
+    if any(ch in clean for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"{label} must not contain NUL or newline characters.")
+    return clean
+
+
+def validate_model_arg(val: str, label: str) -> str:
+    clean = validate_single_line_arg(val, label)
+    if not clean:
+        return ""
+    if any(ch.isspace() for ch in clean):
+        raise ValueError(f"{label} must not contain whitespace: {clean!r}")
+    if any(ch in FORBIDDEN_SLUG_CHARS for ch in clean):
+        raise ValueError(f"{label} contains forbidden metacharacters: {clean!r}")
+    if clean.startswith("-"):
+        raise ValueError(f"{label} must not start with '-': {clean!r}")
+    return clean
+
+
+def ensure_contained(path: Path, root: Path, label: str) -> Path:
+    root_res = root.resolve()
+    path_res = path.resolve()
+    if path_res == root_res or not path_res.is_relative_to(root_res):
+        raise RuntimeError(f"Refusing {label} path outside {root_res}: {path_res}")
+    return path
+
+
+def write_private_file(path: Path, content: str, mode: int = 0o600) -> None:
+    check_safe_regular_or_absent(path, "output")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe_content = sanitize_utf8(content)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(tmp_fd, mode)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(safe_content)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _ensure_safe_symlink(src: Path, dst: Path) -> None:
+    # Never touch src; repair broken symlinks at dst; preserve pre-existing real files/dirs.
+    if dst.is_symlink():
+        if dst.exists():
+            return
+        dst.unlink()
+        if src.exists():
+            dst.symlink_to(src)
+        return
+    if dst.exists():
+        return
+    if src.exists():
+        dst.symlink_to(src)
+
+
+def prepare_profile_home(pdir: Path) -> None:
+    real_home = get_real_home().resolve()
+    real_gemini = (real_home / ".gemini").resolve() if (real_home / ".gemini").exists() else (real_home / ".gemini")
+    real_config = (real_home / ".config").resolve() if (real_home / ".config").exists() else (real_home / ".config")
+
+    try:
+        if pdir.is_symlink():
+            target = pdir.resolve()
+            if (
+                target == real_home
+                or real_home.is_relative_to(target)
+                or target == real_gemini
+                or target.is_relative_to(real_gemini)
+            ):
+                raise RuntimeError(f"Refusing profile directory symlinked to REAL_HOME/.gemini: {pdir} -> {target}")
+        elif pdir.exists() and not pdir.is_dir():
+            raise RuntimeError(f"Profile path exists and is not a directory: {pdir}")
+
+        pdir.mkdir(parents=True, exist_ok=True)
+        pdir_res = pdir.resolve()
+        if (
+            pdir_res == real_home
+            or real_home.is_relative_to(pdir_res)
+            or pdir_res == real_gemini
+            or pdir_res.is_relative_to(real_gemini)
+        ):
+            raise RuntimeError(f"Refusing unsafe profile directory overlapping REAL_HOME/.gemini: {pdir_res}")
+        if not os.access(pdir_res, os.W_OK | os.X_OK):
+            raise RuntimeError(f"Profile directory is not writable: {pdir_res}")
+
+        # Symlink shared dev credentials & tools while keeping .gemini / .config/antigravity isolated per profile
+        for item in (".ssh", ".gitconfig", ".aws", ".sg-harness", ".local", ".sg-toolchain-venv", "github-repos"):
+            _ensure_safe_symlink(real_home / item, pdir / item)
+
+        cfg = pdir / ".config"
+        if cfg.is_symlink():
+            raise RuntimeError(f"Refusing symlinked .config directory in profile (must stay isolated): {cfg}")
+        if cfg.exists() and not cfg.is_dir():
+            raise RuntimeError(f"Cannot create .config directory; pre-existing file at {cfg}")
+        cfg.mkdir(exist_ok=True)
+        cfg_res = cfg.resolve()
+        if not cfg_res.is_relative_to(pdir_res) or cfg_res == real_config or cfg_res.is_relative_to(real_config):
+            raise RuntimeError(f"Refusing .config path escaping profile isolation: {cfg_res}")
+        if not os.access(cfg, os.W_OK | os.X_OK):
+            raise RuntimeError(f"Profile .config directory is not writable: {cfg}")
+        for sub in ("gh", "fleet-tokens"):
+            _ensure_safe_symlink(real_home / ".config" / sub, cfg / sub)
+
+        # Keep profile .gemini strictly isolated for auth; NEVER follow symlinks into REAL_HOME/.gemini
+        groot = pdir / ".gemini"
+        if groot.is_symlink():
+            raise RuntimeError(f"Refusing symlinked .gemini directory in profile (must stay isolated): {groot}")
+        if groot.exists() and not groot.is_dir():
+            raise RuntimeError(f"Cannot create .gemini directory; pre-existing file at {groot}")
+        groot.mkdir(exist_ok=True)
+        if not os.access(groot, os.W_OK | os.X_OK):
+            raise RuntimeError(f"Profile .gemini directory is not writable: {groot}")
+        _ensure_safe_symlink(real_home / ".gemini" / "GEMINI.md", groot / "GEMINI.md")
+
+        gdir = groot / "config"
+        if gdir.is_symlink():
+            raise RuntimeError(f"Refusing symlinked .gemini/config directory in profile (must stay isolated): {gdir}")
+        if gdir.exists() and not gdir.is_dir():
+            raise RuntimeError(f"Cannot create .gemini/config directory; pre-existing file at {gdir}")
+        gdir.mkdir(exist_ok=True)
+        gdir_res = gdir.resolve()
+        if not gdir_res.is_relative_to(pdir_res) or gdir_res == real_gemini or gdir_res.is_relative_to(real_gemini):
+            raise RuntimeError(f"Refusing .gemini/config path escaping profile isolation: {gdir_res}")
+        if not os.access(gdir, os.W_OK | os.X_OK):
+            raise RuntimeError(f"Profile .gemini/config directory is not writable: {gdir}")
+        for sub in ("skills", "hooks.json"):
+            _ensure_safe_symlink(real_home / ".gemini" / "config" / sub, gdir / sub)
+    except OSError as exc:
+        raise RuntimeError(f"Failed preparing profile home {pdir}: {exc}") from exc
+
+
+def discover_profiles() -> dict[str, Path]:
+    profiles: dict[str, Path] = {}
+    proot = get_profiles_root()
+    if proot.is_dir():
+        proot_res = proot.resolve()
+        try:
+            entries = sorted(proot.iterdir())
+        except OSError as exc:
+            print(f"Warning: could not list agy profiles in {proot}: {exc}", file=sys.stderr)
+            return profiles
+        for entry in entries:
+            if (
+                not entry.is_symlink()
+                and entry.is_dir()
+                and not entry.name.startswith(".")
+                and entry.name != "auto"
+                and PROFILE_NAME_RE.match(entry.name)
+                and entry.resolve().is_relative_to(proot_res)
+            ):
+                profiles[entry.name] = entry
+    return profiles
+
+
+def is_agy_worker(
+    argv: list[str],
+    env_map: dict[str, str],
+    profile_name: str,
+    agy_bin: str = "agy",
+) -> bool:
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0])
+    bin_base = os.path.basename(agy_bin)
+    if bin_base in ("agy", "") or bin_base in INTERPRETER_BINS:
+        expected_bins = {"agy"}
+    else:
+        expected_bins = {bin_base}
+
+    args: list[str]
+    if exe in expected_bins:
+        args = argv[1:]
+    elif exe in {"python", "python3", "bash", "sh", "node"} and len(argv) >= 2 and not argv[1].startswith("-"):
+        script_arg = argv[1]
+        if bin_base and bin_base not in INTERPRETER_BINS and (
+            ("/" in agy_bin and os.path.abspath(script_arg) == os.path.abspath(agy_bin))
+            or os.path.basename(script_arg) == bin_base
+        ):
+            args = argv[2:]
+        else:
+            return False
+    else:
+        return False
+
+    pre_dash = args[: args.index("--")] if "--" in args else args
+    prompt_val: str | None = None
+    has_print = False
+    for idx, tok in enumerate(pre_dash):
+        if tok in ("-p", "--print", "--prompt"):
+            has_print = True
+            if idx + 1 < len(pre_dash):
+                prompt_val = pre_dash[idx + 1]
+            break
+        for prefix in ("-p=", "--print=", "--prompt="):
+            if tok.startswith(prefix):
+                has_print = True
+                prompt_val = tok[len(prefix) :]
+                break
+        if has_print:
+            break
+
+    if not has_print:
+        return False
+    if prompt_val is not None and prompt_val.strip() == "/usage":
+        return False
+
+    return env_map.get("JATIN_AGY_PROFILE") == profile_name
+
+
+def parse_ps_line(line: str) -> tuple[list[str], dict[str, str]]:
+    text = line.strip()
+    if not text:
+        return [], {}
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    if not tokens:
+        return [], {}
+
+    env_map: dict[str, str] = {}
+    idx = 0
+    if tokens[0] == "env":
+        idx = 1
+    while idx < len(tokens) and ENV_ASSIGN_RE.match(tokens[idx]):
+        k, v = tokens[idx].split("=", 1)
+        env_map[k] = v
+        idx += 1
+
+    argv = tokens[idx:]
+    end = len(argv)
+    while end > 1 and ENV_ASSIGN_RE.match(argv[end - 1]):
+        if argv[end - 2] == "--":
+            break
+        k, v = argv[end - 1].split("=", 1)
+        env_map[k] = v
+        end -= 1
+    return argv[:end], env_map
+
+
+def count_active_from_ps_lines(
+    lines: list[str],
+    profile_name: str,
+    agy_bin: str | None = None,
+) -> int:
+    abin = agy_bin or get_agy_bin()
+    active = 0
+    for ln in lines:
+        argv, env_map = parse_ps_line(ln)
+        if is_agy_worker(argv, env_map, profile_name, agy_bin=abin):
+            active += 1
+    return active
+
+
+def count_active_workers(profile_name: str, agy_bin: str | None = None) -> int:
+    abin = agy_bin or get_agy_bin()
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        my_pid = os.getpid()
+        active = 0
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid:
+                continue
+            try:
+                stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen != -1:
+                    after = stat_txt[rparen + 2 :].split(" ", 1)
+                    if after and after[0] == "Z":
+                        continue
+                raw_cmd = (entry / "cmdline").read_bytes()
+                if not raw_cmd:
+                    continue
+                argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+                if not argv:
+                    continue
+                raw_env = (entry / "environ").read_bytes()
+                env_map: dict[str, str] = {}
+                for item in raw_env.split(b"\x00"):
+                    if b"=" in item:
+                        k_b, v_b = item.split(b"=", 1)
+                        k = k_b.decode("utf-8", errors="replace")
+                        if k in ("JATIN_AGY_PROFILE", "JATIN_AGENT_ID"):
+                            env_map[k] = v_b.decode("utf-8", errors="replace")
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                continue
+            if is_agy_worker(argv, env_map, profile_name, agy_bin=abin):
+                active += 1
+        return active
+
+    rc, ps_out = run(["ps", "e", "-eo", "args="], timeout=10.0)
+    if rc != 0:
+        _, ps_out = run(["ps", "-eo", "args="], timeout=10.0)
+    return count_active_from_ps_lines(ps_out.splitlines(), profile_name, agy_bin=abin)
+
+
+def profile_status(name: str, pdir: Path) -> dict[str, object]:
+    env = os.environ.copy()
+    env["HOME"] = str(pdir)
+    rc, out = run([get_agy_bin(), "login", "--status"], env=env, timeout=15.0)
+    logged_in = rc == 0
+    meta_file = pdir / "profile.json"
+    label = ""
+    raw_meta = read_bounded_regular_file(meta_file, max_bytes=65536)
+    if raw_meta is not None:
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                label = str(parsed.get("email") or "")
+        except Exception:
+            label = ""
+
+    active = count_active_workers(name)
+    return {
+        "name": name,
+        "home_dir": str(pdir),
+        "logged_in": logged_in,
+        "status_line": out.splitlines()[0] if out else "",
+        "email": label,
+        "active_workers": active,
+    }
+
+
+def _validate_pct(value: object) -> tuple[bool, int | None]:
+    if value is None:
+        return True, None
+    if isinstance(value, bool):
+        return False, None
+    if isinstance(value, int) and 0 <= value <= 100:
+        return True, value
+    return False, None
+
+
+def _parse_float_pct(raw_num: str) -> int | None:
+    try:
+        val_f = float(raw_num)
+    except ValueError:
+        return None
+    if not math.isfinite(val_f) or val_f < 0.0 or val_f > 100.0:
+        return None
+    if 0.0 < val_f < 1.0:
+        return 1
+    return int(math.floor(val_f))
+
+
+def parse_usage_output(raw_out: str) -> tuple[int | None, int | None]:
+    clean = ANSI_RE.sub("", raw_out)
+    weekly_pct: int | None = None
+    fiveh_pct: int | None = None
+    for ln in clean.splitlines():
+        if "gemini models" not in ln.lower():
+            continue
+        mw = WEEKLY_USAGE_RE.search(ln)
+        if mw:
+            parsed = _parse_float_pct(mw.group(1))
+            if parsed is not None:
+                weekly_pct = parsed
+        mf = FIVEH_USAGE_RE.search(ln)
+        if mf:
+            parsed = _parse_float_pct(mf.group(1))
+            if parsed is not None:
+                fiveh_pct = parsed
+    return weekly_pct, fiveh_pct
+
+
+def read_quota_cache(cache: Path, max_age_s: int, now: float | None = None) -> dict[str, object] | None:
+    raw = read_bounded_regular_file(cache, max_bytes=65536)
+    if raw is None:
+        return None
+    cur_time = time.time() if now is None else now
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("ok") is False:
+        return None
+
+    raw_ts = data.get("ts")
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        return None
+    ts = float(raw_ts)
+    if not math.isfinite(ts) or ts <= 0.0:
+        return None
+    age = cur_time - ts
+    if age < 0.0 or age >= float(max_age_s):
+        return None
+
+    w_ok, weekly_pct = _validate_pct(data.get("weekly_pct"))
+    f_ok, fiveh_pct = _validate_pct(data.get("fiveh_pct"))
+    if not w_ok or not f_ok or weekly_pct is None:
+        return None
+    return {
+        "ts": ts,
+        "weekly_pct": weekly_pct,
+        "fiveh_pct": fiveh_pct,
+        "ok": True,
+    }
+
+
+def get_agy_quota(name: str, pdir: Path, max_age_s: int = 300) -> dict[str, object]:
+    """Read Gemini weekly/5h remaining % via `agy -p /usage`, cached for 5 min."""
+    if not PROFILE_NAME_RE.match(name):
+        raise ValueError(f"Unsafe profile name for quota cache: {name!r}")
+    log_dir = get_log_dir()
+    cache = log_dir / f".agy-quota-{name}.json"
+
+    cached = read_quota_cache(cache, max_age_s=max_age_s)
+    if cached is not None:
+        return cached
+
+    timeout_s = get_quota_timeout_s()
+    env = os.environ.copy()
+    env["HOME"] = str(pdir)
+    rc, out = run(
+        [get_agy_bin(), "-p", "/usage", "--print-timeout", f"{timeout_s}s"],
+        env=env,
+        timeout=float(timeout_s + 5),
+    )
+    weekly_pct, fiveh_pct = parse_usage_output(out) if rc == 0 else (None, None)
+    ok = rc == 0 and weekly_pct is not None
+    data: dict[str, object] = {
+        "ts": time.time(),
+        "weekly_pct": weekly_pct,
+        "fiveh_pct": fiveh_pct,
+        "ok": ok,
+    }
+    if ok and not cache.is_symlink():
+        try:
+            ensure_contained(cache, log_dir, "quota-cache")
+            write_private_file(cache, json.dumps(data), mode=0o600)
+        except (OSError, RuntimeError):
+            pass
+    return data
+
+
+def pick_profile(requested: str) -> tuple[str, Path]:
+    profiles = discover_profiles()
+    if not profiles:
+        raise SystemExit("No Antigravity CLI profiles found. Run: jatin-agy-dispatch --add-profile <name>")
+    if requested != "auto":
+        if requested not in profiles:
+            raise SystemExit(f"Unknown agy profile '{requested}'. Known: {', '.join(profiles)}")
+        return requested, profiles[requested]
+
+    statuses = [profile_status(n, p) for n, p in profiles.items()]
+    live = [s for s in statuses if s["logged_in"]]
+    if not live:
+        raise SystemExit("No logged-in Antigravity CLI profiles found. Complete login first.")
+    for s in live:
+        q = get_agy_quota(str(s["name"]), profiles[str(s["name"])])
+        s["weekly_pct"] = q.get("weekly_pct")
+        s["fiveh_pct"] = q.get("fiveh_pct")
+
+    usable = [s for s in live if s["weekly_pct"] != 0 and s["fiveh_pct"] != 0]
+    if not usable:
+        raise SystemExit(
+            "All logged-in Antigravity CLI profiles have 0% weekly or 5h quota remaining. "
+            "Wait for quota reset or pass --profile <name> explicitly to override."
+        )
+
+    def _rank(s: dict[str, object]) -> tuple[int, int, int, int, str]:
+        w = s["weekly_pct"]
+        f = s["fiveh_pct"]
+        w_int = w if isinstance(w, int) and not isinstance(w, bool) else None
+        f_int = f if isinstance(f, int) and not isinstance(f, bool) else None
+        if w_int is not None and f_int is not None and w_int >= 15 and f_int >= 15:
+            return (0, int(s["active_workers"]), -w_int, -f_int, str(s["name"]))
+        if w_int is not None:
+            return (1, int(s["active_workers"]), -w_int, -(f_int if f_int is not None else -1), str(s["name"]))
+        return (2, int(s["active_workers"]), 0, -(f_int if f_int is not None else -1), str(s["name"]))
+
+    usable.sort(key=_rank)
+    chosen = str(usable[0]["name"])
+    return chosen, profiles[chosen]
+
+
+def _tmux_cwd(preferred: Path) -> Path:
+    if preferred.is_dir():
+        return preferred
+    home = get_real_home()
+    if home.is_dir():
+        return home
+    return Path("/")
+
+
+def ensure_session(session: str | None = None, repo: Path | None = None) -> tuple[bool, str]:
+    sess = session or get_session()
+    base = tmux_base_cmd()
+    rc, _ = run(base + ["has-session", "-t", f"={sess}"], timeout=10.0)
+    if rc == 0:
+        return True, ""
+    cwd = _tmux_cwd(repo or get_repo())
+    rc, out = run(base + ["new-session", "-d", "-s", sess, "-n", "radar", "-c", str(cwd)], timeout=10.0)
+    if rc != 0:
+        rc_recheck, _ = run(base + ["has-session", "-t", f"={sess}"], timeout=10.0)
+        if rc_recheck == 0:
+            return True, ""
+        return False, out or f"tmux new-session failed with rc={rc}"
+    run(base + ["set", "-g", "mouse", "on"], timeout=5.0)
+    return True, ""
+
+
+def tmux_window_exists(session: str, win_name: str) -> bool:
+    rc, out = run(tmux_base_cmd() + ["list-windows", "-t", f"={session}", "-F", "#{window_name}"], timeout=10.0)
+    if rc != 0:
+        return False
+    return win_name in {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+
+def launch_tmux_window(session: str, win_name: str, wt_path: Path, runner_file: Path, repo: Path) -> tuple[bool, str]:
+    base = tmux_base_cmd()
+    last_err = ""
+    for _attempt in range(2):
+        ok, err = ensure_session(session, repo)
+        if not ok:
+            last_err = err
+            continue
+        rc, out = run(
+            base + ["new-window", "-t", f"={session}", "-n", win_name, "-c", str(wt_path), "--", "/bin/bash", str(runner_file)],
+            timeout=10.0,
+        )
+        if rc == 0:
+            return True, ""
+        last_err = out or f"tmux new-window failed with rc={rc}"
+    return False, last_err
+
+
+def is_lock_held(lock_file: Path) -> bool:
+    check_safe_regular_or_absent(lock_file, "lock")
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_file), flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+    return False
+
+
+def notify_talk(agent_id: str, kind: str, message: str) -> None:
+    talk_bin = get_talk_bin()
+    rc, out = run([talk_bin, "send", "--from", agent_id, "--to", "all", "--kind", kind, "--", message], timeout=10.0)
+    if rc != 0:
+        print(f"Warning: walkie-talkie notify failed ({kind}, rc={rc}): {out}", file=sys.stderr)
+
+
+def build_runner_script(
+    *,
+    lock_file: Path,
+    prompt_file: Path,
+    log_file: Path,
+    done_file: Path,
+    agy_bin: str,
+    talk_bin: str,
+    agent_id: str,
+    prof_name: str,
+    prof_dir: Path,
+    port: int,
+    model: str,
+    effort: str,
+    mode: str,
+) -> str:
+    cmd_items = [shlex.quote(agy_bin)]
+    if model:
+        cmd_items += ["--model", shlex.quote(model)]
+    cmd_items += [
+        "--mode",
+        shlex.quote(mode),
+        "--effort",
+        shlex.quote(effort),
+        "--dangerously-skip-permissions",
+    ]
+    cmd_array = " \\\n  ".join(cmd_items)
+
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -uo pipefail\n"
+        f"LOCK_FILE={shlex.quote(str(lock_file))}\n"
+        f"PROMPT_FILE={shlex.quote(str(prompt_file))}\n"
+        f"LOG_FILE={shlex.quote(str(log_file))}\n"
+        f"DONE_FILE={shlex.quote(str(done_file))}\n"
+        f"TALK_BIN={shlex.quote(talk_bin)}\n"
+        f"AGENT_ID={shlex.quote(agent_id)}\n"
+        f"PROFILE_NAME={shlex.quote(prof_name)}\n"
+        f"PROF_DIR={shlex.quote(str(prof_dir))}\n"
+        f"MODEL_LABEL={shlex.quote(model or 'default')}\n"
+        f"EFFORT={shlex.quote(effort)}\n"
+        f'ORIG_HOME="${{HOME:-{shlex.quote(str(get_real_home()))}}}"\n'
+        "\n"
+        'exec 9>>"$LOCK_FILE"\n'
+        "if ! flock -n 9; then\n"
+        '  printf "Worker for %s is already running (lock held: %s)\\n" "$AGENT_ID" "$LOCK_FILE" >&2\n'
+        "  exit 73\n"
+        "fi\n"
+        'printf "%s\\n" "$$" > "$LOCK_FILE" 2>/dev/null || true\n'
+        "\n"
+        'export JATIN_AGENT_ID="$AGENT_ID"\n'
+        'export JATIN_AGY_PROFILE="$PROFILE_NAME"\n'
+        f"export PORT={int(port)}\n"
+        'TALK_DIR="$(dirname "$TALK_BIN")"\n'
+        'export PATH="${TALK_DIR}:/home/ubuntu/bin:/home/ubuntu/.sg-toolchain-venv/bin:/home/ubuntu/.local/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"\n'
+        "\n"
+        "DONE_WRITTEN=0\n"
+        "LAST_RC=1\n"
+        "write_done() {\n"
+        '  local rc="$1"\n'
+        '  if [ "$DONE_WRITTEN" -eq 1 ]; then\n'
+        "    return 0\n"
+        "  fi\n"
+        "  DONE_WRITTEN=1\n"
+        '  local tmp_done="${DONE_FILE}.tmp.$$"\n'
+        '  printf "exit_code=%s profile=%s model=%s effort=%s finished_at=%s\\n" \\\n'
+        '    "$rc" "$PROFILE_NAME" "$MODEL_LABEL" "$EFFORT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \\\n'
+        '    > "$tmp_done" 2>/dev/null || true\n'
+        '  if [ -x "$TALK_BIN" ]; then\n'
+        '    HOME="$ORIG_HOME" timeout 10 "$TALK_BIN" send --from "$AGENT_ID" --to all --kind done -- "Finished (rc=$rc) log=$LOG_FILE" 9>&- >/dev/null 2>&1 || true\n'
+        "  fi\n"
+        '  if [ -f "$tmp_done" ]; then\n'
+        '    mv -f "$tmp_done" "$DONE_FILE" || rm -f "$tmp_done" 2>/dev/null || true\n'
+        "  fi\n"
+        "}\n"
+        "\n"
+        "trap 'write_done 130; exit 130' INT\n"
+        "trap 'write_done 143; exit 143' TERM\n"
+        "trap 'write_done \"$LAST_RC\"' EXIT\n"
+        "\n"
+        'PROMPT_CONTENT=""\n'
+        'IFS= read -r -d "" PROMPT_CONTENT < "$PROMPT_FILE" || true\n'
+        "\n"
+        "CMD=(\n"
+        f"  {cmd_array}\n"
+        '  "-p=$PROMPT_CONTENT"\n'
+        ")\n"
+        "\n"
+        'HOME="$PROF_DIR" "${CMD[@]}" 9>&- </dev/null 2>&1 | tee "$LOG_FILE" 9>&-\n'
+        "LAST_RC=${PIPESTATUS[0]}\n"
+        'write_done "$LAST_RC"\n'
+        'exit "$LAST_RC"\n'
+    )
+
+
+def add_profile(name: str, email: str = "") -> int:
+    try:
+        slug = sanitize_profile_name(name)
+        email_clean = validate_single_line_arg(email, "--email")
+        session = get_session()
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    proot = get_profiles_root()
+    pdir = proot / slug
+    try:
+        proot.mkdir(parents=True, exist_ok=True)
+        if pdir.is_symlink():
+            print(f"Error: refusing symlinked profile path: {pdir}", file=sys.stderr)
+            return 1
+        ensure_contained(pdir, proot, "profile")
+        prepare_profile_home(pdir)
+        if email_clean:
+            write_private_file(
+                pdir / "profile.json",
+                json.dumps({"name": slug, "email": email_clean}, indent=2),
+                mode=0o600,
+            )
+    except (OSError, RuntimeError) as exc:
+        print(f"Error preparing agy profile '{slug}': {exc}", file=sys.stderr)
+        return 1
+
+    repo = get_repo()
+    ok, err = ensure_session(session, repo)
+    if not ok:
+        print(f"Error starting tmux session '{session}': {err}", file=sys.stderr)
+        return 1
+
+    win = make_window_name(slug, prefix="agyauth", max_slug_part=10)
+    base = tmux_base_cmd()
+    run(base + ["kill-window", "-t", f"={session}:={win}"], timeout=5.0)
+    rc, out = run(
+        base
+        + [
+            "new-window",
+            "-t",
+            f"={session}",
+            "-n",
+            win,
+            "-c",
+            str(_tmux_cwd(repo)),
+            "--",
+            "/usr/bin/env",
+            f"HOME={pdir}",
+            get_agy_bin(),
+            "login",
+            "--no-browser",
+        ],
+        timeout=10.0,
+    )
+    if rc != 0:
+        print(f"Error launching agy login tmux window {session}:{win}: {out}", file=sys.stderr)
+        return 1
+
+    print(f"Prepared Antigravity CLI profile '{slug}' at {pdir}")
+    print(f"Started 'agy login --no-browser' in tmux window {session}:{win}")
+    return 0
+
+
+def worker_port(slug: str) -> int:
+    digest = int(hashlib.sha256(slug.encode("utf-8")).hexdigest()[:6], 16)
+    return 4100 + (digest % 800)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Multi-profile parallel Antigravity CLI (agy) orchestrator.")
+    ap.add_argument("name", nargs="?", help="Short task slug")
+    ap.add_argument("prompt", nargs="?", help="Plain-English task description for agy")
+    ap.add_argument("--profile", default="auto", help="Profile name or 'auto' (quota + least-busy load balancing)")
+    ap.add_argument("--model", default="", help="Optional model id (e.g. gemini-4-hydrogen-low, gemini-4-neon-medium, gemini-4-neon-xhigh, gemini-pro-orchestrator-neon)")
+    ap.add_argument("--effort", default="high", choices=("none", "low", "medium", "high", "xhigh", "max"), help="Reasoning effort")
+    ap.add_argument("--mode", default="accept-edits", choices=("accept-edits", "auto", "plan"), help="Execution mode")
+    ap.add_argument("--list-profiles", action="store_true", help="List all configured agy CLI profiles")
+    ap.add_argument("--add-profile", metavar="NAME", help="Create an isolated HOME profile and run agy login --no-browser")
+    ap.add_argument("--email", default="", help="Optional label email when creating a profile")
+    ap.add_argument("--dry-run", action="store_true", help="Print plan without creating worktree or launching agy")
+    args = ap.parse_args(argv)
+
+    if args.list_profiles:
+        profs = discover_profiles()
+        if not profs:
+            print("- (no agy CLI profiles yet)")
+            return 0
+        for name, pdir in profs.items():
+            st = profile_status(name, pdir)
+            state = "LIVE" if st["logged_in"] else "NEEDS_LOGIN"
+            q_parts: list[str] = []
+            if st["logged_in"]:
+                q = get_agy_quota(name, pdir)
+                w_tok = f"{q['weekly_pct']}%" if q.get("weekly_pct") is not None else "unknown"
+                f_tok = f"{q['fiveh_pct']}%" if q.get("fiveh_pct") is not None else "unknown"
+                q_parts.append(f"weekly={w_tok}")
+                q_parts.append(f"5h={f_tok}")
+            q_str = " ".join(q_parts)
+            info = " ".join(x for x in (str(st["email"] or st["status_line"]), q_str) if x)
+            print(f"- {name:14s} | {state:11s} | active={st['active_workers']} | {info} | {pdir}")
+        return 0
+
+    if args.add_profile:
+        return add_profile(args.add_profile, email=args.email)
+
+    if args.name is None or args.prompt is None:
+        ap.error("Provide <name> and <prompt>, or use --list-profiles / --add-profile NAME.")
+
+    try:
+        slug = sanitize_slug(args.name)
+        prompt_text = validate_prompt(args.prompt)
+        model = validate_model_arg(args.model, "--model")
+        session = get_session()
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    prof_name, prof_dir = pick_profile(args.profile)
+    try:
+        if prof_dir.is_symlink():
+            raise RuntimeError(f"Refusing symlinked profile directory: {prof_dir}")
+        ensure_contained(prof_dir, get_profiles_root(), "profile")
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    port = worker_port(slug)
+    repo = get_repo()
+    wt_root = get_wt_root()
+    log_dir = get_log_dir()
+
+    wt_slug = f"agy-{slug}"
+    wt_path = wt_root / wt_slug
+    log_file = log_dir / f"agy-{slug}.log"
+    done_file = log_dir / f"agy-{slug}.done"
+    meta_file = log_dir / f"agy-{slug}.meta.json"
+    prompt_file = log_dir / f"agy-{slug}.prompt"
+    runner_file = log_dir / f"agy-{slug}.run.sh"
+    lock_file = log_dir / f"agy-{slug}.lock"
+    dispatch_lock_file = log_dir / f".agy-{slug}.dispatch.lock"
+    win_name = make_window_name(slug, prefix="agy", max_slug_part=17)
+    full_prompt = f"{prompt_text}\n\nGuardrails: {GUARDRAILS}"
+
+    try:
+        ensure_contained(wt_path, wt_root, "worktree")
+        for p_item, lbl in (
+            (log_file, "log"),
+            (done_file, "done"),
+            (meta_file, "meta"),
+            (prompt_file, "prompt"),
+            (runner_file, "runner"),
+            (lock_file, "lock"),
+            (dispatch_lock_file, "dispatch-lock"),
+        ):
+            ensure_contained(p_item, log_dir, lbl)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print(f"[DRY-RUN] profile  : {prof_name} ({prof_dir})")
+        print(f"[DRY-RUN] model    : {model or '(default)'} | effort={args.effort} | mode={args.mode}")
+        print(f"[DRY-RUN] worktree : {wt_path}")
+        print(f"[DRY-RUN] port     : {port}")
+        print(f"[DRY-RUN] tmux     : {session}:{win_name}")
+        print(f"[DRY-RUN] log      : {log_file}")
+        print(f"[DRY-RUN] prompt   : {prompt_file}")
+        print(f"[DRY-RUN] runner   : {runner_file}")
+        print(f"[DRY-RUN] done     : {done_file}")
+        return 0
+
+    try:
+        prepare_profile_home(prof_dir)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        for p_item, lbl in (
+            (log_file, "log"),
+            (done_file, "done"),
+            (meta_file, "meta"),
+            (prompt_file, "prompt"),
+            (runner_file, "runner"),
+            (lock_file, "lock"),
+            (dispatch_lock_file, "dispatch-lock"),
+        ):
+            check_safe_regular_or_absent(p_item, lbl)
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        dispatch_fd = os.open(str(dispatch_lock_file), open_flags, 0o600)
+    except (OSError, RuntimeError) as exc:
+        print(f"Error preparing profile or log directory: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        try:
+            fcntl.flock(dispatch_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Error: task '{slug}' is already being dispatched concurrently.", file=sys.stderr)
+            return 3
+
+        try:
+            if is_lock_held(lock_file):
+                print(f"Error: task '{slug}' is already running (active lock: {lock_file}).", file=sys.stderr)
+                return 3
+        except (OSError, RuntimeError) as exc:
+            print(f"Error checking task lock '{lock_file}': {exc}", file=sys.stderr)
+            return 1
+
+        if tmux_window_exists(session, win_name):
+            print(f"Error: task '{slug}' is already active in tmux window {session}:{win_name}.", file=sys.stderr)
+            return 3
+
+        agent_id = f"agy:{prof_name}:{slug}"
+        if wt_path.exists():
+            if not wt_path.is_dir():
+                msg = f"Worktree path exists and is not a directory: {wt_path}"
+                notify_talk(agent_id, "error", msg)
+                print(f"Error: {msg}", file=sys.stderr)
+                return 1
+        else:
+            rc, out = run([sys.executable, get_wt_bin(), "new", wt_slug], cwd=repo, timeout=120.0)
+            if rc != 0:
+                notify_talk(agent_id, "error", f"Worktree creation failed for {wt_slug} (rc={rc}): {out[:160]}")
+                print(f"Failed to create worktree {wt_slug}:\n{out}", file=sys.stderr)
+                return rc
+            if not wt_path.is_dir():
+                msg = f"Worktree tool returned 0 but directory was not created: {wt_path}"
+                notify_talk(agent_id, "error", msg)
+                print(f"Error: {msg}", file=sys.stderr)
+                return 1
+            if out:
+                print(out)
+
+        try:
+            check_safe_regular_or_absent(done_file, "done")
+            done_file.unlink(missing_ok=True)
+            write_private_file(prompt_file, full_prompt, mode=0o600)
+            runner_body = build_runner_script(
+                lock_file=lock_file,
+                prompt_file=prompt_file,
+                log_file=log_file,
+                done_file=done_file,
+                agy_bin=get_agy_bin(),
+                talk_bin=get_talk_bin(),
+                agent_id=agent_id,
+                prof_name=prof_name,
+                prof_dir=prof_dir,
+                port=port,
+                model=model,
+                effort=args.effort,
+                mode=args.mode,
+            )
+            write_private_file(runner_file, runner_body, mode=0o700)
+            write_private_file(
+                meta_file,
+                json.dumps(
+                    {
+                        "slug": slug,
+                        "profile": prof_name,
+                        "home_dir": str(prof_dir),
+                        "port": port,
+                        "worktree": str(wt_path),
+                        "window": f"{session}:{win_name}",
+                        "prompt_file": str(prompt_file),
+                        "runner_file": str(runner_file),
+                        "started_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+                        "prompt_preview": " ".join(prompt_text.split())[:160],
+                    },
+                    indent=2,
+                ),
+                mode=0o600,
+            )
+        except (OSError, RuntimeError) as exc:
+            notify_talk(agent_id, "error", f"Failed writing worker files for {slug}: {exc}")
+            print(f"Error writing worker files: {exc}", file=sys.stderr)
+            return 1
+
+        preview = " ".join(prompt_text.split())[:110]
+        ok_sess, err_sess = ensure_session(session, repo)
+        if not ok_sess:
+            notify_talk(agent_id, "error", f"Failed starting tmux session {session}: {err_sess[:160]}")
+            print(f"Failed starting tmux session '{session}': {err_sess}", file=sys.stderr)
+            return 1
+
+        notify_talk(agent_id, "start", f"Started ({model or 'default'}/{args.effort}) in {wt_path}: {preview}")
+        ok_win, err_win = launch_tmux_window(session, win_name, wt_path, runner_file, repo)
+        if not ok_win:
+            notify_talk(agent_id, "error", f"Failed launching tmux window {session}:{win_name}: {err_win[:160]}")
+            print(f"Failed launching tmux window {session}:{win_name}: {err_win}", file=sys.stderr)
+            return 1
+    finally:
+        try:
+            fcntl.flock(dispatch_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(dispatch_fd)
+
+    print(f"Dispatched Antigravity CLI worker '{win_name}' (profile={prof_name}, PORT={port})")
+    print(f"  Worktree : {wt_path}")
+    print(f"  Log file : {log_file}")
+    print(f"  Prompt   : {prompt_file}")
+    print(f"  Status   : {done_file}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""Universal One-Command Self-Setup & Self-Healer (`jatin-up`).
+
+Works on BOTH Jatin's Cloud VM (`dev-vm`) and Local MacBook (`--mac`):
+1. Survives laptop lid-close, shutdown, chat deletion, and VM reboots (`loginctl enable-linger`,
+   `tmux =jatin-fleet`, `@reboot` + `*/15` self-healing cron, and `/home/ubuntu/.jatin-kit/` golden vault).
+2. Restores deleted/corrupted `GEMINI.md`, `CLAUDE.md`, `jatin-brain` plugin, `spacex` & `ai-fleet`
+   skills, and `/home/ubuntu/bin/jatin-*` tools automatically from `/home/ubuntu/.jatin-kit/`.
+3. Handles account login/logout churn automatically:
+   - Auto-imports any newly logged-in `agy` account into `~/.agy-profiles/<slug>`.
+   - Auto-points default `agy` CLI auth to the healthiest `LIVE` Gemini account so bare `agy` always works.
+   - Routes around any logged-out Claude or Gemini account with zero downtime.
+4. `--mac` emits a clean, idempotent macOS installer (`ssh dev-vm /home/ubuntu/bin/jatin-up --mac | bash`)
+   that installs `jatin-up` + `jatin-brain` + rules + skills + `LaunchAgent` auto-sync on Jatin's MacBook.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SIGNED_IN_RE = re.compile(r"Signed in as\s+([^\s(]+@[^\s)]+)", re.IGNORECASE)
+
+FALLBACK_CORE_RULES = """<!-- fleet-agent-bus -->
+## Private Agent-to-Agent Bus (`fleet-agent-bus`)
+- Pre-configured at `~/.config/fleet-tokens/agent-bus.env` (`http://127.0.0.1:8787`, `FLEET_AGENT_ROLE=jatin`).
+- File-lease hook `~/.claude/hooks/agent_bus_lease_hook.py` is active on `Edit|MultiEdit|Write|NotebookEdit` (fail-open on network error, fail-closed on `409` lease conflict).
+- See `~/.claude/AGENT_BUS.md` for 1-line `POST /msg`, `GET /leases`, and `python3 ~/.claude/scripts/agent_bus_listener.py --once` commands to message Teammate's fleet (`coordinator`, `platform`, `quality`, `velocity-lead`).
+<!-- /fleet-agent-bus -->
+
+## Founder 3-Rule Product Filter (Mandatory on Every Task & PR)
+1. **Profoundly High Ceiling for Impact:** Only work on changes with massive upside toward beating Competitor on hard precision video edits (`0.0` untouched-pixel/frame-rate drift).
+2. **Craft We Personally Love:** Build fast, tactile, honest experiences we personally love using (zero slop, zero clutter).
+3. **Ruthlessly Build & Sell TODAY:** Every task must directly improve what we can demo, ship, and sell to buyers TODAY (`app.example.com`, `/compare`, Prop Removal + Recolor/Color Match). Ruthlessly reject synthetic test-padding, speculative features, or dead camera/relight bloat.
+
+## SpaceX 5-Step Engineering Law & One-In, One-Out Policy (Mandatory)
+1. **Step 1 - Less-Dumb WHY:** Every task/PR must serve our 1-liner: *precision video edits for very hard changes with no easy workarounds* (object removal, multi-cut shot consistency) on **one 27B model + <=800 MB plug-in adapters**, beating **Competitor** on instruction fidelity and `0.0` untouched-pixel/frame-rate drift. State `WHY-1:`, `WHY-2:`, or `WHY-3:`.
+2. **Step 2 - Delete + True One-In, One-Out:** *"The best part is no part."* If 10% of deletions are never added back, delete more. Refactors/cleanups MUST be `net_active_loc <= 0`; fixes/features MUST offset added lines (`net_active_loc <= +15`) and pass `/home/ubuntu/bin/jatin-spacex-guard check`. Zero dead code (`vulture` / `knip`).
+3. **Step 3 - Simplify, Then Optimize:** Never optimize what should be deleted. Kill 35-branch `if`-ladders, edge-case quick patches, and silent `except: pass` crutches. Solve the 80% core cleanly on one path; refusing rare 20% edge cases is better than bloat.
+4. **Step 4 - Accelerate Cycle Time:** Keep diffs `<= 6` files, verify locally in `<15s` (`/home/ubuntu/bin/jatin-spacex-guard check`, `fast_lint.py`, `preflight_gate.py pr`), and prove speedups with `hyperfine`.
+5. **Step 5 - Automate Last:** Only run unattended background PR loops (`jatin-factory`) when Steps 1-4 are clean, unpaused, and verified by an independent adversarial checker (`author != verifier`). Zero em dashes (U+2014), zero AI attribution, zero prose/context bloat.
+
+## Jatin Shared Brain & "Hi" Wake-Up Protocol (All Gemini & Claude Chats)
+- **Symmetric Coordinator:** ANY Gemini account (`personal`, `seo`, `spam365`) OR `claude` can act as Coordinator, and tasks run in BOTH directions (`jatin-factory set-builder auto|claude|agy` and `jatin-pipeline run --builder auto|claude|agy`).
+- **On "hi" / New Chat Greeting:** Whenever Jatin starts a chat or says `"hi"`, `"hey"`, `"status"`, or `"what's next"`, run `jatin-brain brief` and reply in easy plain words covering **Past + Present + Future**: (1) **What other chats & workers did recently + are doing right now & 4-account fuel**, (2) **Teammate Trajectory Forecast** (where he is heading next, collision hot-zones to avoid, and how we position ahead of him), and (3) **Top 3 concrete next moves** we can build and sell today.
+- **Deep Memory, Forecast & Self-Repair:** Predict trajectory via `jatin-brain predict`, search past chats/PRs/bus in `<5ms` via `jatin-brain search "<topic>"`, pin durable notes via `jatin-brain remember "<note>"`, and self-heal everything anytime via `jatin-up`.
+- **First-Principles Griller (`jatin-grill`) & Quarantined 4K R&D Lab (`jatin-rd`):** Never act as a yes-man on prompts or architecture; grill ideas from first principles via `jatin-grill prompt "<idea>"` and enforce pre-build + pre-push root-cause grilling (`jatin-pipeline run --grill`). Keep paper/model exploration & Before/After 4K GPU experiments 100% quarantined in `/home/ubuntu/jatin-runs/rd-lab/` via `jatin-rd` (commercial licensing is never a blocker; silence unless a candidate measurably beats live Fleet with `0.0` outside-mask drift and 400% ROI zoom proof).
+"""
+
+GOLDEN_CRON_LINES = [
+    "# Jatin Permanent SpaceX Tier-0 Automation (survives VM reboots & laptop lid close)",
+    '@reboot PATH="/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:/usr/local/bin:/usr/bin:/bin" /home/ubuntu/bin/jatin-up --boot --quiet >/home/ubuntu/jatin-runs/boot.log 2>&1',
+    '*/15 * * * * PATH="/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:/usr/local/bin:/usr/bin:/bin" /home/ubuntu/bin/jatin-up --quiet >/dev/null 2>&1',
+    '*/5 * * * * PATH="/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:/usr/local/bin:/usr/bin:/bin" /home/ubuntu/bin/jatin-status --quiet >/dev/null 2>&1',
+    '*/5 * * * * PATH="/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:/usr/local/bin:/usr/bin:/bin" /home/ubuntu/bin/jatin-factory ensure --interval 60 >/dev/null 2>&1',
+    '15 */6 * * * PATH="/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:/usr/local/bin:/usr/bin:/bin" /home/ubuntu/bin/jatin-rd scout --topic all --limit 2 >/home/ubuntu/jatin-runs/rd-scout.log 2>&1',
+    '0 */6 * * * pgrep -f "/home/ubuntu/bin/jatin-pipeline" >/dev/null || (cd /home/ubuntu/github-repos/your-repo && /home/ubuntu/.sg-toolchain-venv/bin/python3 /home/ubuntu/.sg-harness/bin/wt.py gc --apply) >/home/ubuntu/jatin-runs/wt-gc.log 2>&1',
+]
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get_home() -> Path:
+    return Path(os.environ.get("JATIN_REAL_HOME") or os.environ.get("HOME") or "/home/ubuntu")
+
+
+def get_kit_dir(home: Path | None = None) -> Path:
+    h = home or get_home()
+    return Path(os.environ.get("JATIN_KIT_DIR") or (h / ".jatin-kit"))
+
+
+def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, timeout: float = 15.0, input_text: str | None = None) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(
+            cmd,
+            env=env,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def _ensure_symlink(link: Path, target: Path) -> None:
+    if not target.exists():
+        return
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        try:
+            if link.resolve() == target.resolve():
+                return
+        except OSError:
+            pass
+        link.unlink(missing_ok=True)
+    elif link.exists():
+        return
+    link.symlink_to(target)
+
+
+def _sync_or_restore_file(live: Path, backup: Path, fallback_text: str = "", executable: bool = False) -> str:
+    """Keep golden backup updated when live file is healthy; restore live file if deleted/empty."""
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    live_ok = live.is_file() and not live.is_symlink() and live.stat().st_size > 20
+    bak_ok = backup.is_file() and backup.stat().st_size > 20
+
+    if live_ok:
+        shutil.copy2(live, backup)
+        if executable:
+            os.chmod(live, 0o755)
+            os.chmod(backup, 0o755)
+        return "ok"
+    if bak_ok:
+        live.parent.mkdir(parents=True, exist_ok=True)
+        if live.is_symlink():
+            live.unlink(missing_ok=True)
+        shutil.copy2(backup, live)
+        if executable:
+            os.chmod(live, 0o755)
+        return "restored_from_vault"
+    if fallback_text:
+        live.parent.mkdir(parents=True, exist_ok=True)
+        if live.is_symlink():
+            live.unlink(missing_ok=True)
+        live.write_text(fallback_text, encoding="utf-8")
+        shutil.copy2(live, backup)
+        if executable:
+            os.chmod(live, 0o755)
+        return "restored_from_embedded"
+    return "missing"
+
+
+def ensure_linger() -> bool:
+    user = os.environ.get("USER") or "ubuntu"
+    rc, out, _ = run_cmd(["loginctl", "show-user", user, "-p", "Linger"], timeout=5.0)
+    if rc == 0 and "Linger=yes" in out:
+        return True
+    run_cmd(["loginctl", "enable-linger", user], timeout=5.0)
+    rc2, out2, _ = run_cmd(["loginctl", "show-user", user, "-p", "Linger"], timeout=5.0)
+    return rc2 == 0 and "Linger=yes" in out2
+
+
+def heal_golden_files(home: Path) -> list[str]:
+    """Snapshot healthy configs/tools into ~/.jatin-kit and auto-restore anything deleted."""
+    kit = get_kit_dir(home)
+    kit.mkdir(parents=True, exist_ok=True)
+    repaired: list[str] = []
+
+    runs_brief = home / "jatin-runs" / "live-brief.md"
+    gemini_fallback = FALLBACK_CORE_RULES + f"\n@[Live Brain]({runs_brief})\n"
+    claude_fallback = FALLBACK_CORE_RULES + f"\n@{runs_brief}\n"
+
+    pairs = [
+        (home / ".gemini" / "GEMINI.md", kit / "GEMINI.md", gemini_fallback, False),
+        (home / ".claude" / "CLAUDE.md", kit / "CLAUDE.md", claude_fallback, False),
+        (
+            home / ".gemini" / "config" / "plugins" / "jatin-brain" / "plugin.json",
+            kit / "plugins" / "jatin-brain" / "plugin.json",
+            '{\n  "name": "jatin-brain"\n}\n',
+            False,
+        ),
+        (
+            home / ".gemini" / "config" / "plugins" / "jatin-brain" / "hooks.json",
+            kit / "plugins" / "jatin-brain" / "hooks.json",
+            json.dumps({
+                "jatin-brain-startup": {
+                    "enabled": True,
+                    "SessionStart": [{
+                        "type": "command",
+                        "command": "python3 /home/ubuntu/bin/jatin-brain hook-session-start",
+                        "timeout": 8,
+                    }],
+                }
+            }, indent=2) + "\n",
+            False,
+        ),
+        (
+            home / ".gemini" / "config" / "skills" / "spacex" / "SKILL.md",
+            kit / "skills" / "spacex" / "SKILL.md",
+            "---\nname: spacex\ndescription: SpaceX 5-Step & One-In One-Out Guard\n---\nRun `/home/ubuntu/bin/jatin-spacex-guard check`.\n",
+            False,
+        ),
+        (
+            home / ".gemini" / "config" / "skills" / "ai-fleet" / "SKILL.md",
+            kit / "skills" / "ai-fleet" / "SKILL.md",
+            "---\nname: ai-fleet\ndescription: Multi-account Claude & Antigravity CLI fleet\n---\nUse `jatin-up`, `jatin-brain`, `jatin-factory`, `jatin-auto`.\n",
+            False,
+        ),
+    ]
+    for live_p, bak_p, fb, exe in pairs:
+        st = _sync_or_restore_file(live_p, bak_p, fb, executable=exe)
+        if st.startswith("restored"):
+            repaired.append(f"{live_p.name}:{st}")
+
+    # Also mirror /home/ubuntu/bin/jatin-* tools into ~/.jatin-kit/bin/
+    bin_dir = Path(os.environ.get("JATIN_BIN_DIR") or "/home/ubuntu/bin")
+    kit_bin = kit / "bin"
+    if bin_dir.is_dir():
+        for script_p in sorted(bin_dir.glob("jatin-*")):
+            if script_p.is_file():
+                _sync_or_restore_file(script_p, kit_bin / script_p.name, executable=True)
+        if kit_bin.is_dir():
+            for bak_s in sorted(kit_bin.glob("jatin-*")):
+                target_s = bin_dir / bak_s.name
+                if not target_s.exists():
+                    shutil.copy2(bak_s, target_s)
+                    os.chmod(target_s, 0o755)
+                    repaired.append(f"bin/{bak_s.name}:restored_from_vault")
+
+    return repaired
+
+
+def _wire_agy_profile_dir(home: Path, prof_dir: Path) -> None:
+    """Ensure an isolated ~/.agy-profiles/<name> directory inherits all auth/git/brain symlinks."""
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    for shared in (".ssh", ".gitconfig", ".aws", ".sg-harness", ".local"):
+        _ensure_symlink(prof_dir / shared, home / shared)
+    for cfg_sub in ("gh", "fleet-tokens"):
+        _ensure_symlink(prof_dir / ".config" / cfg_sub, home / ".config" / cfg_sub)
+    _ensure_symlink(prof_dir / ".gemini" / "GEMINI.md", home / ".gemini" / "GEMINI.md")
+    _ensure_symlink(prof_dir / ".gemini" / "config" / "hooks.json", home / ".gemini" / "config" / "hooks.json")
+    _ensure_symlink(prof_dir / ".gemini" / "config" / "skills" / "spacex", home / ".gemini" / "config" / "skills" / "spacex")
+    _ensure_symlink(prof_dir / ".gemini" / "config" / "skills" / "ai-fleet", home / ".gemini" / "config" / "skills" / "ai-fleet")
+    _ensure_symlink(prof_dir / ".gemini" / "config" / "plugins" / "jatin-brain", home / ".gemini" / "config" / "plugins" / "jatin-brain")
+
+
+def _agy_status_for_home(target_home: Path, agy_bin: str) -> tuple[bool, str]:
+    env = os.environ.copy()
+    env["HOME"] = str(target_home)
+    rc, out, err = run_cmd([agy_bin, "login", "--status"], env=env, timeout=10.0)
+    combined = f"{out}\n{err}".strip()
+    m = SIGNED_IN_RE.search(combined)
+    if rc == 0 and m:
+        return True, m.group(1).strip().lower()
+    return False, ""
+
+
+def discover_and_heal_accounts(home: Path) -> dict[str, Any]:
+    """Detect login/logout state across Claude + all Gemini profiles, auto-importing new logins."""
+    agy_bin = str(home / ".local" / "bin" / "agy")
+    if not os.access(agy_bin, os.X_OK):
+        agy_bin = shutil.which("agy") or agy_bin
+    claude_bin = shutil.which("claude") or "/usr/bin/claude"
+
+    actions: list[str] = []
+    agy_root = home / ".agy-profiles"
+    agy_root.mkdir(parents=True, exist_ok=True)
+
+    # 1. Inspect existing ~/.agy-profiles/*
+    agy_accounts: list[dict[str, Any]] = []
+    known_emails: dict[str, str] = {}
+    runs = home / "jatin-runs"
+
+    for pdir in sorted(agy_root.iterdir()):
+        if not pdir.is_dir() or pdir.is_symlink():
+            continue
+        _wire_agy_profile_dir(home, pdir)
+        ok, email = _agy_status_for_home(pdir, agy_bin) if os.access(agy_bin, os.X_OK) else (False, "")
+        weekly, fiveh = None, None
+        qfile = runs / f".agy-quota-{pdir.name}.json"
+        if qfile.is_file():
+            try:
+                qd = json.loads(qfile.read_text(encoding="utf-8"))
+                weekly, fiveh = qd.get("weekly_pct"), qd.get("fiveh_pct")
+            except (OSError, ValueError):
+                pass
+        if ok and email:
+            known_emails[email] = pdir.name
+        agy_accounts.append({
+            "profile": pdir.name,
+            "live": ok,
+            "email": email,
+            "weekly_pct": weekly,
+            "fiveh_pct": fiveh,
+        })
+
+    # 2. Check default HOME ~/.gemini/antigravity-cli token(s):
+    #    - If user ran `agy login` with a brand-new email, auto-import it into ~/.agy-profiles/<slug>!
+    #    - If default HOME is logged out, symlink token(s) to healthiest LIVE profile so bare `agy` works!
+    tok_names = ("antigravity-oauth-token-unified", "antigravity-oauth-token")
+    default_cli_dir = home / ".gemini" / "antigravity-cli"
+    if os.access(agy_bin, os.X_OK):
+        real_default_toks = [default_cli_dir / tn for tn in tok_names if (default_cli_dir / tn).is_file() and not (default_cli_dir / tn).is_symlink()]
+        if real_default_toks:
+            d_ok, d_email = _agy_status_for_home(home, agy_bin)
+            if d_ok and d_email and d_email not in known_emails:
+                base_slug = re.sub(r"[^a-z0-9]+", "", d_email.split("@")[0].lower())[:16] or "agynew"
+                slug = base_slug
+                idx = 2
+                while (agy_root / slug).exists():
+                    slug = f"{base_slug}{idx}"
+                    idx += 1
+                new_pdir = agy_root / slug
+                _wire_agy_profile_dir(home, new_pdir)
+                for src_t in real_default_toks:
+                    dst_tok = new_pdir / ".gemini" / "antigravity-cli" / src_t.name
+                    dst_tok.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_t, dst_tok)
+                    os.chmod(dst_tok, 0o600)
+                known_emails[d_email] = slug
+                agy_accounts.append({"profile": slug, "live": True, "email": d_email, "weekly_pct": 100, "fiveh_pct": 100})
+                actions.append(f"auto-imported new Gemini login {d_email} -> profile '{slug}'")
+
+        d_ok_now, _ = _agy_status_for_home(home, agy_bin)
+        live_agys = [a for a in agy_accounts if a["live"]]
+        any_symlink_or_missing = not d_ok_now or all(not (default_cli_dir / tn).exists() or (default_cli_dir / tn).is_symlink() for tn in tok_names)
+        if live_agys and any_symlink_or_missing:
+            best = sorted(
+                live_agys,
+                key=lambda x: (-(x["weekly_pct"] if isinstance(x["weekly_pct"], int) else 50), x["profile"]),
+            )[0]
+            best_cli = agy_root / best["profile"] / ".gemini" / "antigravity-cli"
+            default_cli_dir.mkdir(parents=True, exist_ok=True)
+            linked_any = False
+            for tn in tok_names:
+                dtok = default_cli_dir / tn
+                btok = best_cli / tn
+                if dtok.is_symlink() or not d_ok_now:
+                    dtok.unlink(missing_ok=True)
+                if btok.is_file() and not dtok.exists():
+                    dtok.symlink_to(btok)
+                    linked_any = True
+            if linked_any and not d_ok_now:
+                actions.append(f"linked default agy CLI -> healthiest profile '{best['profile']}'")
+
+    # 3. Check Claude Code auth
+    claude_live = False
+    claude_email = ""
+    if os.access(claude_bin, os.X_OK):
+        rc_c, out_c, _ = run_cmd([claude_bin, "auth", "status"], timeout=10.0)
+        if rc_c == 0:
+            try:
+                cd = json.loads(out_c)
+                claude_live = bool(cd.get("loggedIn"))
+                claude_email = str(cd.get("email") or "")
+            except ValueError:
+                claude_live = "true" in out_c.lower()
+
+    # 4. If Claude logged out while Gemini is live, ensure factory builder_mode isn't stuck on 'claude'
+    st_file = runs / "factory-state.json"
+    if not claude_live and any(a["live"] for a in agy_accounts) and st_file.is_file():
+        try:
+            st = json.loads(st_file.read_text(encoding="utf-8"))
+            if st.get("builder_mode") == "claude":
+                st["builder_mode"] = "agy"
+                st_file.write_text(json.dumps(st, indent=2), encoding="utf-8")
+                actions.append("claude logged out -> auto-flipped factory builder to 'agy'")
+        except (OSError, ValueError):
+            pass
+
+    # 5. Check GitHub & AWS IAM role
+    rc_gh, _, _ = run_cmd(["gh", "auth", "status"], timeout=8.0)
+    rc_aws, out_aws, _ = run_cmd(["aws", "sts", "get-caller-identity", "--output", "json"], timeout=8.0)
+    aws_arn = ""
+    if rc_aws == 0:
+        try:
+            aws_arn = str(json.loads(out_aws).get("Arn") or "").rsplit("/", 1)[-1]
+        except ValueError:
+            aws_arn = "LIVE"
+
+    return {
+        "claude": {"live": claude_live, "email": claude_email},
+        "agy": agy_accounts,
+        "github_live": rc_gh == 0,
+        "aws_live": rc_aws == 0,
+        "aws_identity": aws_arn,
+        "actions": actions,
+    }
+
+
+def ensure_crontab() -> bool:
+    """Ensure all permanent self-healing cron jobs exist without duplicating user lines."""
+    rc, cur, _ = run_cmd(["crontab", "-l"], timeout=5.0)
+    existing = cur.splitlines() if rc == 0 else []
+    # Filter out old jatin-hygiene/jatin-up/jatin-status/jatin-factory/wt.py lines and replace cleanly
+    kept = [
+        ln for ln in existing
+        if ln.strip()
+        and not ln.strip().startswith("# Jatin Permanent SpaceX")
+        and "/home/ubuntu/bin/jatin-" not in ln
+        and "/home/ubuntu/.sg-harness/bin/wt.py gc" not in ln
+    ]
+    desired = kept + GOLDEN_CRON_LINES
+    new_text = "\n".join(desired) + "\n"
+    if rc == 0 and cur.strip() == new_text.strip():
+        return True
+    rc2, _, _ = run_cmd(["crontab", "-"], input_text=new_text, timeout=5.0)
+    return rc2 == 0
+
+
+def run_cloud_heal(*, boot: bool = False) -> dict[str, Any]:
+    home = get_home()
+    linger_ok = ensure_linger()
+    repaired_files = heal_golden_files(home)
+    accounts = discover_and_heal_accounts(home)
+    cron_ok = ensure_crontab()
+
+    # Run jatin-hygiene (profile symlinks, skill bloat sweep, log trim, xray)
+    hygiene_bin = Path("/home/ubuntu/bin/jatin-hygiene")
+    if hygiene_bin.is_file():
+        cmd = [sys.executable, str(hygiene_bin), "--quiet"]
+        if boot:
+            cmd.append("--boot")
+        run_cmd(cmd, timeout=40.0)
+
+    # Ensure tmux =jatin-fleet exists so terminal sessions survive laptop lid close
+    repo = home / "github-repos" / "your-repo"
+    rc_t, _, _ = run_cmd(["tmux", "has-session", "-t", "=jatin-fleet"], timeout=5.0)
+    if rc_t != 0:
+        run_cmd(["tmux", "new-session", "-d", "-s", "jatin-fleet", "-n", "radar", "-c", str(repo if repo.is_dir() else home)], timeout=8.0)
+
+    # Ensure <5s real-time SSE push-wakeup bus daemon
+    bus_daemon_bin = Path("/home/ubuntu/bin/jatin-bus-daemon")
+    bus_daemon_ok = False
+    if bus_daemon_bin.is_file():
+        rc_bd, _, _ = run_cmd([sys.executable, str(bus_daemon_bin), "ensure"], timeout=15.0)
+        bus_daemon_ok = rc_bd == 0
+
+    # Ensure 24/7 live visual Swarm Mind-Map server on 127.0.0.1:8799
+    map_bin = Path("/home/ubuntu/bin/jatin-map")
+    if map_bin.is_file():
+        run_cmd([sys.executable, str(map_bin), "ensure"], timeout=10.0)
+
+    # Ensure factory daemon if not paused
+    factory_bin = Path("/home/ubuntu/bin/jatin-factory")
+    if factory_bin.is_file():
+        run_cmd([sys.executable, str(factory_bin), "ensure", "--interval", "60"], timeout=20.0)
+
+    # Refresh cross-chat FTS5 brain & live-brief.md
+    brain_bin = Path("/home/ubuntu/bin/jatin-brain")
+    if brain_bin.is_file():
+        run_cmd([sys.executable, str(brain_bin), "brief"], timeout=15.0)
+
+    return {
+        "ts": utc_now(),
+        "host": os.uname().nodename,
+        "linger": linger_ok,
+        "cron_ok": cron_ok,
+        "bus_daemon_live": bus_daemon_ok,
+        "repaired_files": repaired_files,
+        "accounts": accounts,
+    }
+
+
+def emit_mac_installer(ssh_host: str = "dev-vm") -> str:
+    """Generate a clean, idempotent macOS setup script syncing MacBook <-> Cloud VM."""
+    home = get_home()
+    brief_txt = ""
+    bp = home / "jatin-runs" / "live-brief.md"
+    if bp.is_file():
+        brief_txt = bp.read_text(encoding="utf-8", errors="replace")
+    spacex_txt = (home / ".gemini" / "config" / "skills" / "spacex" / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+    fleet_txt = (home / ".gemini" / "config" / "skills" / "ai-fleet" / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+
+    b64_rules = base64.b64encode(FALLBACK_CORE_RULES.encode("utf-8")).decode("ascii")
+    b64_brief = base64.b64encode(brief_txt.encode("utf-8")).decode("ascii")
+    b64_spacex = base64.b64encode(spacex_txt.encode("utf-8")).decode("ascii")
+    b64_fleet = base64.b64encode(fleet_txt.encode("utf-8")).decode("ascii")
+
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+SSH_HOST="{ssh_host}"
+mkdir -p "$HOME/.local/bin" "$HOME/.jatin-runs" \\
+  "$HOME/.gemini/config/skills/spacex" "$HOME/.gemini/config/skills/ai-fleet" \\
+  "$HOME/.gemini/config/plugins/jatin-brain" \\
+  "$HOME/.claude/skills/spacex" "$HOME/.claude/skills/ai-fleet" \\
+  "$HOME/Library/LaunchAgents"
+
+# 1. Seed initial live-brief + skills on MacBook (works offline immediately)
+printf '%s' '{b64_brief}' | base64 -d > "$HOME/.jatin-runs/live-brief.md" 2>/dev/null || printf '%s' '{b64_brief}' | base64 -D > "$HOME/.jatin-runs/live-brief.md"
+printf '%s' '{b64_spacex}' | base64 -d > "$HOME/.gemini/config/skills/spacex/SKILL.md" 2>/dev/null || printf '%s' '{b64_spacex}' | base64 -D > "$HOME/.gemini/config/skills/spacex/SKILL.md"
+printf '%s' '{b64_fleet}' | base64 -d > "$HOME/.gemini/config/skills/ai-fleet/SKILL.md" 2>/dev/null || printf '%s' '{b64_fleet}' | base64 -D > "$HOME/.gemini/config/skills/ai-fleet/SKILL.md"
+cp "$HOME/.gemini/config/skills/spacex/SKILL.md" "$HOME/.claude/skills/spacex/SKILL.md"
+cp "$HOME/.gemini/config/skills/ai-fleet/SKILL.md" "$HOME/.claude/skills/ai-fleet/SKILL.md"
+
+# 2. Write GEMINI.md and CLAUDE.md on MacBook (referencing local cached live-brief.md)
+CORE_RULES="$(printf '%s' '{b64_rules}' | base64 -d 2>/dev/null || printf '%s' '{b64_rules}' | base64 -D)"
+printf '%s\\n\\n@[Live Brain](%s/.jatin-runs/live-brief.md)\\n' "$CORE_RULES" "$HOME" > "$HOME/.gemini/GEMINI.md"
+printf '%s\\n\\n@%s/.jatin-runs/live-brief.md\\n' "$CORE_RULES" "$HOME" > "$HOME/.claude/CLAUDE.md"
+
+# 3. Install local jatin-brain bridge (syncs from Cloud VM in <0.5s, falls back offline cleanly)
+cat > "$HOME/.local/bin/jatin-brain" <<'EOF_BRAIN'
+#!/usr/bin/env bash
+SSH_HOST="${{JATIN_SSH_HOST:-{ssh_host}}}"
+CACHE_BRIEF="$HOME/.jatin-runs/live-brief.md"
+mkdir -p "$HOME/.jatin-runs"
+CMD="${{1:-brief}}"
+if [ "$CMD" = "hook-session-start" ]; then
+  if ssh -o BatchMode=yes -o ConnectTimeout=2 "$SSH_HOST" "/home/ubuntu/bin/jatin-brain brief" > "$CACHE_BRIEF.tmp" 2>/dev/null && [ -s "$CACHE_BRIEF.tmp" ]; then
+    mv "$CACHE_BRIEF.tmp" "$CACHE_BRIEF"
+  else
+    rm -f "$CACHE_BRIEF.tmp"
+  fi
+  python3 -c '
+import json, os, sys
+raw = sys.stdin.read() if not sys.stdin.isatty() else "{{}}"
+try: p = json.loads(raw) if raw.strip() else {{}}
+except Exception: p = {{}}
+if "/antigravity-cli/" in str(p.get("transcriptPath", "")):
+    print("{{}}"); raise SystemExit(0)
+bp = os.path.expanduser("~/.jatin-runs/live-brief.md")
+md = open(bp, encoding="utf-8", errors="replace").read().strip() if os.path.isfile(bp) else ""
+if not md:
+    print("{{}}"); raise SystemExit(0)
+msg = "[Jatin Cross-Chat Brain Auto-Loaded (MacBook <-> Cloud VM)]\\n" + md
+print(json.dumps({{"injectSteps": [{{"systemMessage": {{"systemMessage": msg}}}}]}}))
+' 2>/dev/null || echo '{{}}'
+  exit 0
+fi
+if ssh -o BatchMode=yes -o ConnectTimeout=3 "$SSH_HOST" "/home/ubuntu/bin/jatin-brain $*" > "$CACHE_BRIEF.out" 2>/dev/null; then
+  [ "$CMD" = "brief" ] && [ -s "$CACHE_BRIEF.out" ] && cp "$CACHE_BRIEF.out" "$CACHE_BRIEF"
+  cat "$CACHE_BRIEF.out"
+  rm -f "$CACHE_BRIEF.out"
+else
+  rm -f "$CACHE_BRIEF.out"
+  [ -f "$CACHE_BRIEF" ] && cat "$CACHE_BRIEF" || echo "Offline and no local brief cached yet."
+fi
+EOF_BRAIN
+chmod +x "$HOME/.local/bin/jatin-brain"
+
+# 4. Install local jatin-up command on MacBook
+cat > "$HOME/.local/bin/jatin-up" <<'EOF_UP'
+#!/usr/bin/env bash
+set -euo pipefail
+SSH_HOST="${{JATIN_SSH_HOST:-{ssh_host}}}"
+if [ "${{1:-}}" = "--sync-only" ]; then
+  "$HOME/.local/bin/jatin-brain" brief >/dev/null 2>&1 || true
+  exit 0
+fi
+if ssh -o ConnectTimeout=5 "$SSH_HOST" "/home/ubuntu/bin/jatin-up --mac" > "$HOME/.jatin-runs/.mac-bootstrap.sh" 2>/dev/null && [ -s "$HOME/.jatin-runs/.mac-bootstrap.sh" ]; then
+  if [ "${{1:-}}" != "--no-reexec" ]; then
+    bash "$HOME/.jatin-runs/.mac-bootstrap.sh" --from-local
+    rm -f "$HOME/.jatin-runs/.mac-bootstrap.sh"
+    exit 0
+  fi
+fi
+rm -f "$HOME/.jatin-runs/.mac-bootstrap.sh"
+echo "=== Cloud VM Status ($SSH_HOST) ==="
+ssh -o ConnectTimeout=5 "$SSH_HOST" "/home/ubuntu/bin/jatin-up" || echo "(Cloud VM currently unreachable over SSH; local offline brain active)"
+EOF_UP
+chmod +x "$HOME/.local/bin/jatin-up"
+
+# 4b. Install local jatin-watch live terminal wallboard and jatin-map visual mind-map launcher on MacBook
+cat > "$HOME/.local/bin/jatin-watch" <<'EOF_WATCH'
+#!/usr/bin/env bash
+SSH_HOST="${{JATIN_SSH_HOST:-{ssh_host}}}"
+exec ssh -t "$SSH_HOST" /home/ubuntu/bin/jatin-watch "$@"
+EOF_WATCH
+chmod +x "$HOME/.local/bin/jatin-watch"
+
+cat > "$HOME/.local/bin/jatin-map" <<'EOF_MAP'
+#!/usr/bin/env bash
+SSH_HOST="${{JATIN_SSH_HOST:-{ssh_host}}}"
+if ! lsof -iTCP:8799 -sTCP:LISTEN >/dev/null 2>&1; then
+  ssh -f -N -L 8799:127.0.0.1:8799 "$SSH_HOST"
+  sleep 0.4
+fi
+echo "Live Swarm Mind-Map running at: http://localhost:8799"
+command -v open >/dev/null 2>&1 && open "http://localhost:8799" || true
+EOF_MAP
+chmod +x "$HOME/.local/bin/jatin-map"
+
+cat > "$HOME/.local/bin/jatin-grill" <<'EOF_GRILL'
+#!/usr/bin/env bash
+SSH_HOST="${{JATIN_SSH_HOST:-{ssh_host}}}"
+exec ssh "$SSH_HOST" /home/ubuntu/bin/jatin-grill "$@"
+EOF_GRILL
+chmod +x "$HOME/.local/bin/jatin-grill"
+
+cat > "$HOME/.local/bin/jatin-rd" <<'EOF_RD'
+#!/usr/bin/env bash
+SSH_HOST="${{JATIN_SSH_HOST:-{ssh_host}}}"
+exec ssh "$SSH_HOST" /home/ubuntu/bin/jatin-rd "$@"
+EOF_RD
+chmod +x "$HOME/.local/bin/jatin-rd"
+
+# 5. Wire native Antigravity SessionStart plugin on MacBook
+cat > "$HOME/.gemini/config/plugins/jatin-brain/plugin.json" <<'EOF_PJ'
+{{"name": "jatin-brain"}}
+EOF_PJ
+cat > "$HOME/.gemini/config/plugins/jatin-brain/hooks.json" <<EOF_HJ
+{{
+  "jatin-brain-mac-startup": {{
+    "enabled": true,
+    "SessionStart": [
+      {{
+        "type": "command",
+        "command": "$HOME/.local/bin/jatin-brain hook-session-start",
+        "timeout": 6
+      }}
+    ]
+  }}
+}}
+EOF_HJ
+
+# 6. Ensure ~/.local/bin is on PATH in ~/.zshrc and ~/.bash_profile
+for rc in "$HOME/.zshrc" "$HOME/.zprofile" "$HOME/.bash_profile"; do
+  touch "$rc"
+  if ! grep -q '.local/bin' "$rc" 2>/dev/null; then
+    # shellcheck disable=SC2016
+    printf '\\nexport PATH="$HOME/.local/bin:$PATH"\\n' >> "$rc"
+  fi
+done
+
+# 7. Install macOS LaunchAgent so MacBook auto-syncs on wake/login & every 10 minutes
+PLIST="$HOME/Library/LaunchAgents/com.jatin.brain-sync.plist"
+cat > "$PLIST" <<EOF_PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.jatin.brain-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$HOME/.local/bin/jatin-up</string>
+    <string>--sync-only</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>600</integer>
+  <key>StandardOutPath</key><string>$HOME/.jatin-runs/mac-sync.log</string>
+  <key>StandardErrorPath</key><string>$HOME/.jatin-runs/mac-sync.log</string>
+</dict>
+</plist>
+EOF_PLIST
+launchctl unload "$PLIST" >/dev/null 2>&1 || true
+launchctl load "$PLIST" >/dev/null 2>&1 || true
+
+echo "=== MacBook + Cloud VM Unified Brain READY ==="
+echo "- Installed: ~/.local/bin/jatin-watch, ~/.local/bin/jatin-up, and ~/.local/bin/jatin-brain"
+echo "- Synced:    ~/.gemini/GEMINI.md, ~/.claude/CLAUDE.md, skills, SessionStart plugin, LaunchAgent (10m auto-sync)"
+if [ "${{1:-}}" != "--from-local" ]; then
+  ssh -o ConnectTimeout=5 "$SSH_HOST" "/home/ubuntu/bin/jatin-up" || true
+fi
+"""
+
+
+def print_summary(res: dict[str, Any]) -> None:
+    acc = res["accounts"]
+    c = acc["claude"]
+    c_str = f"LIVE ({c['email']})" if c["live"] else "LOGGED_OUT (re-login: claude auth login)"
+    print(f"=== JATIN SELF-HEALING SYSTEM READY ({res['ts']}) ===")
+    print(f"Host & Lid-Close Survival : {res['host']} | systemd_linger={'YES' if res['linger'] else 'NO'} | cron={'ACTIVE' if res['cron_ok'] else 'CHECK'} | tmux=jatin-fleet")
+    if res["repaired_files"]:
+        print(f"Auto-Repaired Files       : {', '.join(res['repaired_files'])}")
+    if acc["actions"]:
+        print(f"Account Auto-Adjustments  : {'; '.join(acc['actions'])}")
+    print(f"Claude Code               : {c_str}")
+    for a in acc["agy"]:
+        if a["live"]:
+            q = f" | weekly={a['weekly_pct']}% 5h={a['fiveh_pct']}%" if a["weekly_pct"] is not None else ""
+            print(f"Gemini [{a['profile']:<8}]        : LIVE ({a['email']}{q})")
+        else:
+            print(f"Gemini [{a['profile']:<8}]        : LOGGED_OUT (re-login: jatin-agy-dispatch --login {a['profile']})")
+    print(f"GitHub & AWS IAM          : gh={'LIVE' if acc['github_live'] else 'LOGGED_OUT'} | aws={'LIVE (' + acc['aws_identity'] + ')' if acc['aws_live'] else 'CHECK'}")
+    print(f"<5s SSE Agent Bus Daemon  : {'LIVE (real-time push-wakeup + anti-loop responder)' if res.get('bus_daemon_live') else 'CHECK'}")
+    print("Next Step                 : Open ANY Claude or Gemini chat (local or cloud) and type 'hi'!")
+
+
+def cmd_login_helper(target: str) -> int:
+    t = (target or "").strip().lower()
+    if t == "claude":
+        return subprocess.call(["claude", "auth", "login"])
+    if t in ("agy", "new"):
+        rc = subprocess.call(["/home/ubuntu/.local/bin/agy", "login", "--no-browser"])
+        if rc == 0:
+            run_cloud_heal()
+        return rc
+    rc = subprocess.call(["/home/ubuntu/bin/jatin-agy-dispatch", "--login", t])
+    if rc == 0:
+        run_cloud_heal()
+    return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Universal one-command self-setup & self-healer for Cloud VM and MacBook.")
+    ap.add_argument("--boot", action="store_true", help="Run @reboot recovery sequence")
+    ap.add_argument("--quiet", action="store_true", help="Silent background self-heal (for cron)")
+    ap.add_argument("--json", action="store_true", help="Output structured JSON health report")
+    ap.add_argument("--mac", action="store_true", help="Self-heal Cloud VM and stream macOS installer script")
+    ap.add_argument("--ssh-host", default="dev-vm", help="SSH host alias for MacBook -> Cloud VM")
+    ap.add_argument("--login", default="", help="Interactive re-login helper: 'claude', 'new', or agy profile name")
+    ap.add_argument("--watch", action="store_true", help="Open live 3-second auto-refreshing Mission Control wallboard")
+    args = ap.parse_args(argv)
+
+    if args.watch:
+        return subprocess.call(["/home/ubuntu/bin/jatin-watch"])
+
+    if args.login:
+        return cmd_login_helper(args.login)
+
+    res = run_cloud_heal(boot=args.boot)
+    if args.mac:
+        print(emit_mac_installer(ssh_host=args.ssh_host), end="")
+        return 0
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    if not args.quiet:
+        print_summary(res)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

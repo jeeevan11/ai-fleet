@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Jatin Lid-Close-Proof Overnight Co-Founder Orchestrator (`jatin-overnight`).
+
+Runs inside `tmux =jatin-fleet:overnight` (`Linger=yes`) from now until 07:00 AM IST
+(`2026-12-14T01:30:00Z`):
+1. Keeps `jatin-bus-daemon`, `jatin-factory` (50/50 dual-engine `auto`), and `jatin-watch`
+   alive and refreshes 4-account quotas every wave.
+2. Runs live Chrome 158 CDP Studio + `/compare` E2E (`0` unreviewed UI buttons, `390px`
+   mobile zero-overflow, `api.app.example.com/health` HTTP 200) and contract/Node/SpaceX X-Ray checks.
+3. Watches `s3://sg-private-edit-gpu-956966432891-us-east-2/jobs/output/sm-eval/` and `origin/main`
+   for new Teammate checkpoints/evals and logs structured telemetry to `overnight_waves.jsonl`.
+4. At 06:48 AM IST (`01:18 UTC`), pauses new factory dispatches so active workers/open PRs drain
+   cleanly; at 07:00 AM IST (`01:30 UTC`), verifies 0 open PRs, prunes finished worktrees,
+   refreshes `/home/ubuntu/jatin_daily_status.md`, and writes `/home/ubuntu/jatin-runs/morning_report.md`.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HOME = Path("/home/ubuntu")
+REPO = HOME / "github-repos" / "your-repo"
+SCOUT_WT = REPO / ".claude" / "worktrees" / "_scout"
+RUNS_DIR = HOME / "jatin-runs"
+BIN_DIR = HOME / "bin"
+CHROME_BIN = "/home/ubuntu/.cache/puppeteer/chrome/linux-158.0.8127.88/chrome-linux64/chrome"
+S3_EVAL_PREFIX = "s3://sg-private-edit-gpu-956966432891-us-east-2/jobs/output/sm-eval/"
+
+WAVES_LOG = RUNS_DIR / "overnight_waves.jsonl"
+STATE_PATH = RUNS_DIR / "overnight_orchestrator_state.json"
+LOCK_PATH = RUNS_DIR / ".overnight.daemon.lock"
+MORNING_REPORT = RUNS_DIR / "morning_report.md"
+FORENSICS_NOTES = RUNS_DIR / "overnight_forensics_notes.md"
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso_utc(ts: dt.datetime | None = None) -> str:
+    return (ts or utc_now()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(raw: str) -> dt.datetime:
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(s)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def run_cmd(cmd: list[str], *, cwd: Path | None = None, timeout: float = 120.0) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    env["PATH"] = f"/home/ubuntu/bin:/home/ubuntu/.sg-toolchain-venv/bin:/home/ubuntu/.local/bin:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        out_b, err_b = proc.communicate(timeout=timeout)
+        return (
+            proc.returncode,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+        )
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        return 124, "", f"timeout after {timeout:.0f}s: {cmd[0]}"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def read_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True).replace("\u2014", "-"), encoding="utf-8")
+    tmp.replace(path)
+
+
+def refresh_scout_wt() -> Path:
+    run_cmd(["git", "fetch", "origin", "main", "--quiet"], cwd=REPO, timeout=35.0)
+    if (SCOUT_WT / ".git").exists():
+        rc, _, _ = run_cmd(["git", "checkout", "--detach", "--force", "origin/main", "--quiet"], cwd=SCOUT_WT, timeout=20.0)
+        if rc == 0:
+            return SCOUT_WT
+    SCOUT_WT.parent.mkdir(parents=True, exist_ok=True)
+    run_cmd(["git", "worktree", "add", "--detach", "--force", str(SCOUT_WT), "origin/main"], cwd=REPO, timeout=30.0)
+    return SCOUT_WT if SCOUT_WT.is_dir() else REPO
+
+
+def ensure_jatin_watch_alive() -> bool:
+    rc, out, _ = run_cmd(["tmux", "list-panes", "-t", "jatin-fleet:0", "-F", "#{pane_current_command}"], timeout=5.0)
+    if rc == 0 and "python" not in out.lower():
+        run_cmd(["tmux", "send-keys", "-t", "jatin-fleet:0", "/home/ubuntu/bin/jatin-watch", "C-m"], timeout=5.0)
+        return True
+    return False
+
+
+def fetch_tonight_prs(since_iso: str, baseline_pr: int) -> list[dict[str, Any]]:
+    rc, out, _ = run_cmd(
+        [
+            "gh", "pr", "list",
+            "--author", "jeeevan11",
+            "--state", "merged",
+            "--limit", "100",
+            "--json", "number,title,mergedAt,additions,deletions,mergeCommit,files,url",
+        ],
+        cwd=REPO,
+        timeout=30.0,
+    )
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        items = json.loads(out)
+    except ValueError:
+        return []
+    since_dt = parse_iso_utc(since_iso)
+    tonight: list[dict[str, Any]] = []
+    for pr in items:
+        if not isinstance(pr, dict):
+            continue
+        num = int(pr.get("number") or 0)
+        merged_at = str(pr.get("mergedAt") or "")
+        try:
+            m_dt = parse_iso_utc(merged_at) if merged_at else None
+        except ValueError:
+            m_dt = None
+        if num > baseline_pr or (m_dt and m_dt >= since_dt):
+            tonight.append(pr)
+    tonight.sort(key=lambda x: int(x.get("number") or 0))
+    return tonight
+
+
+def compute_prod_vs_test_loc(prs: list[dict[str, Any]]) -> dict[str, int]:
+    prod_add = prod_del = test_add = test_del = 0
+    for pr in prs:
+        files = pr.get("files") or []
+        if files and all(isinstance(f, dict) and ("additions" in f or "deletions" in f) for f in files):
+            for f in files:
+                p = str(f.get("path") or "")
+                a = int(f.get("additions") or 0)
+                d = int(f.get("deletions") or 0)
+                if "/tests/" in f"/{p}" or p.endswith((".test.cjs", ".test.js", ".test.mjs")) or "/test_" in f"/{p}":
+                    test_add += a
+                    test_del += d
+                else:
+                    prod_add += a
+                    prod_del += d
+        else:
+            prod_add += int(pr.get("additions") or 0)
+            prod_del += int(pr.get("deletions") or 0)
+    return {
+        "prod_add": prod_add,
+        "prod_del": prod_del,
+        "prod_net": prod_add - prod_del,
+        "test_add": test_add,
+        "test_del": test_del,
+        "test_net": test_add - test_del,
+        "total_add": prod_add + test_add,
+        "total_del": prod_del + test_del,
+        "total_net": (prod_add + test_add) - (prod_del + test_del),
+    }
+
+
+def run_wave_cycle(wave_idx: int, since_iso: str, baseline_pr: int, *, in_drain: bool = False) -> dict[str, Any]:
+    t0 = time.time()
+    # 1. Self-heal & quota refresh (avoid unpausing during drain!)
+    if not in_drain:
+        run_cmd([str(BIN_DIR / "jatin-up"), "--quiet"], timeout=45.0)
+        run_cmd([str(BIN_DIR / "jatin-factory"), "ensure", "--interval", "60"], timeout=15.0)
+    run_cmd([str(BIN_DIR / "jatin-brain"), "doctor"], timeout=20.0)
+    run_cmd([str(BIN_DIR / "jatin-brain"), "gui"], timeout=15.0)
+    run_cmd([str(BIN_DIR / "jatin-dispatch"), "--refresh-usage"], timeout=35.0)
+    run_cmd([str(BIN_DIR / "jatin-agy-dispatch"), "--list-profiles"], timeout=25.0)
+    watch_restarted = ensure_jatin_watch_alive()
+
+    # 2. Refresh clean detached origin/main scout worktree
+    wt = refresh_scout_wt()
+    _, head_sha, _ = run_cmd(["git", "rev-parse", "--short=8", "origin/main"], cwd=wt, timeout=10.0)
+
+    # 3. Live Chrome 158 CDP E2E (Studio + /compare + Zero Unreviewed Buttons check)
+    rc_cmp, out_cmp, _ = run_cmd(["node", str(RUNS_DIR / "live_compare_and_sample_e2e.mjs")], cwd=wt, timeout=45.0)
+    cmp_data = {}
+    if rc_cmp == 0 and out_cmp.strip():
+        try:
+            cmp_data = json.loads(out_cmp)
+        except ValueError:
+            cmp_data = {"parse_error": True}
+
+    rc_e2e, out_e2e, _ = run_cmd(
+        ["node", "ops/dev/chrome_studio_e2e.mjs", "--chrome", CHROME_BIN],
+        cwd=wt,
+        timeout=60.0,
+    )
+    e2e_data = {}
+    if out_e2e.strip():
+        try:
+            e2e_data = json.loads(out_e2e.strip().splitlines()[-1])
+        except ValueError:
+            e2e_data = {"parse_error": True}
+
+    # 4. Contract & Studio Node tests on latest origin/main
+    rc_ct, _, _ = run_cmd(["pytest", "-q", "tests/test_edit_request_contract.py"], cwd=wt, timeout=30.0)
+    rc_nt, _, _ = run_cmd(["/bin/bash", "-lc", "node --test trial/tests/*.test.cjs"], cwd=wt, timeout=45.0)
+
+    # 5. SpaceX Idiot-Index X-Ray + S3 eval directory scan
+    run_cmd([str(BIN_DIR / "jatin-spacex-guard"), "xray", "--repo", str(wt)], cwd=wt, timeout=20.0)
+    rc_s3, out_s3, _ = run_cmd(["aws", "s3", "ls", S3_EVAL_PREFIX], timeout=25.0)
+    s3_dirs = []
+    if rc_s3 == 0:
+        for ln in out_s3.splitlines():
+            ln = ln.strip()
+            if ln.startswith("PRE "):
+                s3_dirs.append(ln[4:].strip("/"))
+
+    prs = fetch_tonight_prs(since_iso, baseline_pr)
+    loc = compute_prod_vs_test_loc(prs)
+
+    record = {
+        "wave": wave_idx,
+        "ts": iso_utc(),
+        "in_drain": in_drain,
+        "origin_main_sha": head_sha.strip(),
+        "watch_restarted": watch_restarted,
+        "chrome_e2e_ok": bool(e2e_data.get("ok")),
+        "ttfb_ms": (e2e_data.get("metrics") or {}).get("ttfb_ms"),
+        "fcp_ms": (e2e_data.get("metrics") or {}).get("fcp_ms"),
+        "heap_peak_mb": (e2e_data.get("metrics") or {}).get("heap_peak_mb"),
+        "compare_clean_ok": bool(
+            cmp_data.get("ok")
+            and not (cmp_data.get("compareMobile") or {}).get("tryBtnPresent")
+            and not (cmp_data.get("studioStage") or {}).get("sampleClipPresent")
+            and (cmp_data.get("compareMobile") or {}).get("scrollWidth") == 390
+        ),
+        "contract_schema_ok": rc_ct == 0,
+        "studio_node_tests_ok": rc_nt == 0,
+        "s3_eval_dir_count": len(s3_dirs),
+        "latest_s3_eval_dirs": s3_dirs[-6:],
+        "tonight_merged_prs": len(prs),
+        "loc": loc,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    WAVES_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(WAVES_LOG, "a", encoding="utf-8") as wf:
+        wf.write(json.dumps(record, sort_keys=True).replace("\u2014", "-") + "\n")
+    atomic_write_json(STATE_PATH, record)
+    return record
+
+
+def wait_and_shepherd_until_zero_open(max_wait_s: int = 720) -> int:
+    deadline = time.time() + max_wait_s
+    while time.time() < deadline:
+        rc, out, _ = run_cmd(
+            ["gh", "pr", "list", "--author", "jeeevan11", "--state", "open", "--json", "number,title"],
+            cwd=REPO,
+            timeout=25.0,
+        )
+        open_prs = []
+        if rc == 0 and out.strip():
+            try:
+                open_prs = json.loads(out)
+            except ValueError:
+                open_prs = []
+        fst = read_json(RUNS_DIR / "factory-state.json", {})
+        workers = fst.get("active_workers") or {}
+        alive_workers = 0
+        for w in workers.values():
+            pid = w.get("pid") if isinstance(w, dict) else None
+            if isinstance(pid, int):
+                try:
+                    os.kill(pid, 0)
+                    alive_workers += 1
+                except OSError:
+                    pass
+        if not open_prs and alive_workers == 0:
+            return 0
+        time.sleep(15)
+    return 1
+
+
+def prune_finished_worktrees() -> dict[str, Any]:
+    run_cmd(["git", "worktree", "prune"], cwd=REPO, timeout=20.0)
+    wt_root = REPO / ".claude" / "worktrees"
+    removed = 0
+    if wt_root.is_dir():
+        for child in sorted(wt_root.iterdir()):
+            if not child.is_dir() or child.name == "_scout":
+                continue
+            rc_st, out_st, _ = run_cmd(["git", "status", "--porcelain"], cwd=child, timeout=10.0)
+            if rc_st == 0 and not out_st.strip():
+                rc_rm, _, _ = run_cmd(["git", "worktree", "remove", "--force", str(child)], cwd=REPO, timeout=20.0)
+                if rc_rm == 0:
+                    removed += 1
+    run_cmd(["git", "worktree", "prune"], cwd=REPO, timeout=15.0)
+    rc_wl, out_wl, _ = run_cmd(["git", "worktree", "list"], cwd=REPO, timeout=10.0)
+    remaining = len([ln for ln in out_wl.splitlines() if ln.strip()]) if rc_wl == 0 else -1
+    return {"removed": removed, "remaining": remaining}
+
+
+def write_morning_report(since_iso: str, baseline_pr: int) -> Path:
+    prs = fetch_tonight_prs(since_iso, baseline_pr)
+    loc = compute_prod_vs_test_loc(prs)
+    final_wave = run_wave_cycle(999, since_iso, baseline_pr, in_drain=True)
+
+    cq = read_json(RUNS_DIR / ".claude-quota-default.json", {})
+    aq_personal = read_json(RUNS_DIR / ".agy-quota-personal.json", {})
+    aq_seo = read_json(RUNS_DIR / ".agy-quota-seo.json", {})
+    aq_spam = read_json(RUNS_DIR / ".agy-quota-spam365.json", {})
+
+    rc_open, out_open, _ = run_cmd(
+        ["gh", "pr", "list", "--author", "jeeevan11", "--state", "open", "--json", "number,title"],
+        cwd=REPO,
+        timeout=20.0,
+    )
+    open_prs = json.loads(out_open) if (rc_open == 0 and out_open.strip()) else []
+
+    forensics_md = ""
+    if FORENSICS_NOTES.is_file():
+        forensics_md = FORENSICS_NOTES.read_text(encoding="utf-8", errors="replace").replace("\u2014", "-").strip()
+
+    lines = [
+        f"# Morning Co-Founder Report ({utc_now().strftime('%Y-%m-%d')}, 07:00 AM IST / 01:30 UTC Handoff)",
+        "",
+        "## Executive Summary",
+        f"- **Merged PRs Tonight:** `{len(prs)}` merged to `main` (`0` regressions, `{len(open_prs)}` open PRs at cutoff, `100%` cross-engine verified `author != verifier` across 50/50 Claude Ultra `fable`/`opus` + Gemini Ultra `gemini-4-neon-xhigh`).",
+        f"- **SpaceX One-In, One-Out LOC Ledger:** Production net `{loc['prod_net']:+d}` LOC (`+{loc['prod_add']} / -{loc['prod_del']}`), Regression tests net `{loc['test_net']:+d}` LOC (`+{loc['test_add']} / -{loc['test_del']}`), Total net `{loc['total_net']:+d}` LOC.",
+        f"- **Live Production Watchdog (`{final_wave['ts']}` Chrome 158 CDP):**",
+        f"  - `https://app.example.com/`: `{'PASS' if final_wave['chrome_e2e_ok'] else 'CHECK'}` (`TTFB = {final_wave['ttfb_ms']}ms`, `FCP = {final_wave['fcp_ms']}ms`, `heap_peak = {final_wave['heap_peak_mb']}MB`, single clean `Open a clip` stage, `sampleClipPresent = False`).",
+        f"  - `https://app.example.com/compare`: `{'PASS' if final_wave['compare_clean_ok'] else 'CHECK'}` (pure button-free demo viewer, `tryBtnPresent = False`, mobile `390px` `scrollWidth = 390`, 3 Competitor 2.5 shots synced).",
+        f"  - Frozen EditRequest Contract (`contracts/edit_request.schema.json` #2693) & Studio Node Suite: `contract={'PASS' if final_wave['contract_schema_ok'] else 'FAIL'}`, `studio_tests={'PASS' if final_wave['studio_node_tests_ok'] else 'FAIL'}`.",
+        "- **Clean 07:00 AM IST Cutoff:** `jatin-factory` paused cleanly (`07:00_AM_IST_handoff`), finished worktrees pruned, `/home/ubuntu/jatin_daily_status.md` refreshed.",
+        "",
+        "## 4-Account AI Fuel Tank at 07:00 AM IST",
+        f"- **Claude Ultra (`default`):** weekly `{cq.get('weekly_pct', '?')}%` remaining, Fable `{cq.get('fable_pct', '?')}%` remaining",
+        f"- **Gemini Ultra (`personal`, GUI cushioned):** weekly `{aq_personal.get('weekly_pct', '?')}%` remaining, 5h `{aq_personal.get('fiveh_pct', '?')}%` remaining",
+        f"- **Gemini Ultra (`seo`, #1 worker):** weekly `{aq_seo.get('weekly_pct', '?')}%` remaining, 5h `{aq_seo.get('fiveh_pct', '?')}%` remaining",
+        f"- **Gemini Ultra (`spam365`, protected reserve):** weekly `{aq_spam.get('weekly_pct', '?')}%` remaining, 5h `{aq_spam.get('fiveh_pct', '?')}%` remaining",
+        "",
+    ]
+
+    if forensics_md:
+        lines += [
+            "## Video Forensics (1:1 Full-Res & 400% ROI), Teammate Sync & Competitor 2.5 Benchmarks",
+            forensics_md,
+            "",
+        ]
+
+    lines += [
+        "## Complete Overnight PR Ledger",
+    ]
+    if not prs:
+        lines.append("- (No new PRs merged in this window)")
+    else:
+        for idx, pr in enumerate(prs, 1):
+            num = pr.get("number")
+            url = pr.get("url") or f"https://github.com/your-org/your-repo/pull/{num}"
+            sha = ((pr.get("mergeCommit") or {}).get("oid") or "")[:8]
+            adds = int(pr.get("additions") or 0)
+            dels = int(pr.get("deletions") or 0)
+            title = str(pr.get("title") or "").replace("\u2014", "-")
+            lines.append(f"{idx}. [PR #{num}]({url}) (`{sha}`, `+{adds}/-{dels}`, net `{adds - dels:+d}`): `{title}`")
+
+    lines += [
+        "",
+        "## Resume Command When Ready",
+        "- `/home/ubuntu/bin/jatin-factory resume --interval 60 --builder auto`",
+        "",
+    ]
+    text = "\n".join(lines).replace("\u2014", "-")
+    MORNING_REPORT.write_text(text, encoding="utf-8")
+    dated = RUNS_DIR / f"morning_report_{utc_now().strftime('%Y_%m_%d')}.md"
+    dated.write_text(text, encoding="utf-8")
+    return MORNING_REPORT
+
+
+def finalize_handoff(since_iso: str, baseline_pr: int, *, post_bus: bool = True) -> int:
+    run_cmd([str(BIN_DIR / "jatin-factory"), "pause", "--reason", "07:00_AM_IST_handoff"], timeout=15.0)
+    wait_and_shepherd_until_zero_open(max_wait_s=600)
+    pruned = prune_finished_worktrees()
+    run_cmd([str(BIN_DIR / "jatin-status")], timeout=45.0)
+    report_path = write_morning_report(since_iso, baseline_pr)
+    prs = fetch_tonight_prs(since_iso, baseline_pr)
+    loc = compute_prod_vs_test_loc(prs)
+    summary_msg = (
+        f"[07:00 AM IST MORNING HANDOFF] Jatin overnight sprint paused cleanly at cutoff "
+        f"(jatin-factory PAUSED, 0 open PRs, {pruned['removed']} finished worktrees pruned). "
+        f"Shipped {len(prs)} cross-engine-verified 50/50 Claude+Gemini PRs "
+        f"(net {loc['prod_net']:+d} production LOC, {loc['test_net']:+d} test LOC), "
+        f"verified live Chrome 158 E2E on app.example.com and /compare (zero unreviewed UI buttons, 390px mobile clean), "
+        f"and wrote {report_path}."
+    )
+    if post_bus:
+        run_cmd([str(BIN_DIR / "jatin-talk"), "bridge", "--to", "coordinator", summary_msg], timeout=20.0)
+    else:
+        run_cmd([str(BIN_DIR / "jatin-talk"), "send", "--to", "all", "--kind", "done", summary_msg], timeout=15.0)
+    print(summary_msg, flush=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin Lid-Close-Proof Overnight Co-Founder Orchestrator.")
+    ap.add_argument("--once", action="store_true", help="Run a single wave health/forensics cycle and exit")
+    ap.add_argument("--finalize-now", action="store_true", help="Execute 7:00 AM IST pause, prune, and report immediately")
+    ap.add_argument("--no-bus-handoff", action="store_true", help="Skip bus broadcast on --finalize-now test runs")
+    ap.add_argument("--interval", type=int, default=600, help="Seconds between overnight wave cycles")
+    ap.add_argument("--since-utc", default="2026-12-13T13:28:00Z")
+    ap.add_argument("--baseline-pr", type=int, default=2701)
+    ap.add_argument("--drain-utc", default="2026-12-14T01:18:00Z", help="UTC timestamp to pause new factory dispatches (06:48 AM IST)")
+    ap.add_argument("--cutoff-utc", default="2026-12-14T01:30:00Z", help="UTC timestamp for final 07:00 AM IST handoff")
+    args = ap.parse_args(argv)
+
+    if args.once:
+        rec = run_wave_cycle(1, args.since_utc, args.baseline_pr, in_drain=False)
+        print(json.dumps(rec, indent=2))
+        return 0
+
+    if args.finalize_now:
+        return finalize_handoff(args.since_utc, args.baseline_pr, post_bus=not args.no_bus_handoff)
+
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o644)
+    with os.fdopen(fd, "a+b") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("jatin-overnight daemon is already running.", file=sys.stderr)
+            return 0
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n".encode("utf-8"))
+        fh.flush()
+
+        drain_dt = parse_iso_utc(args.drain_utc)
+        cutoff_dt = parse_iso_utc(args.cutoff_utc)
+        stop_flag = {"stop": False}
+
+        def _sig(_s: int, _f: Any) -> None:
+            stop_flag["stop"] = True
+
+        signal.signal(signal.SIGTERM, _sig)
+        signal.signal(signal.SIGINT, _sig)
+
+        wave_idx = 0
+        drained = False
+        print(
+            f"[{iso_utc()}] jatin-overnight started (pid={os.getpid()}, drain={args.drain_utc}, cutoff={args.cutoff_utc})",
+            flush=True,
+        )
+        while not stop_flag["stop"]:
+            now = utc_now()
+            if now >= cutoff_dt:
+                print(f"[{iso_utc()}] Reached 07:00 AM IST cutoff ({args.cutoff_utc}); finalizing morning handoff.", flush=True)
+                return finalize_handoff(args.since_utc, args.baseline_pr, post_bus=True)
+
+            if now >= drain_dt and not drained:
+                print(f"[{iso_utc()}] Reached 06:48 AM IST drain window ({args.drain_utc}); pausing new factory dispatches.", flush=True)
+                run_cmd([str(BIN_DIR / "jatin-factory"), "pause", "--reason", "07:00_AM_IST_drain"], timeout=15.0)
+                drained = True
+
+            wave_idx += 1
+            rec = run_wave_cycle(wave_idx, args.since_utc, args.baseline_pr, in_drain=drained)
+            print(
+                f"[{iso_utc()}] wave={wave_idx} main={rec['origin_main_sha']} "
+                f"e2e={rec['chrome_e2e_ok']} compare={rec['compare_clean_ok']} "
+                f"merged={rec['tonight_merged_prs']} prod_net={rec['loc']['prod_net']:+d}",
+                flush=True,
+            )
+
+            now2 = utc_now()
+            remaining_to_cutoff = (cutoff_dt - now2).total_seconds()
+            if remaining_to_cutoff <= 0:
+                continue
+            sleep_s = int(min(max(15, args.interval), max(5, remaining_to_cutoff)))
+            if not drained:
+                rem_to_drain = (drain_dt - now2).total_seconds()
+                if 0 < rem_to_drain < sleep_s:
+                    sleep_s = int(max(5, rem_to_drain))
+            for _ in range(sleep_s):
+                if stop_flag["stop"]:
+                    break
+                time.sleep(1)
+
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

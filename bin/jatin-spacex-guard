@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Jatin's SpaceX 5-Step & One-In, One-Out Anti-Bloat Harness (`jatin-spacex-guard`).
+
+Enforces Elon Musk's Starbase 5-Step Algorithm + Teammate's One-In, One-Out rule
+per diff (not waiting for a repo-wide cap), powered by open-source static engines:
+  - Step 1 (Less-Dumb Requirements): WHY-1/2/3 hard-edit alignment + focused scope (<=6 files unless net deletion).
+  - Step 2 (Delete + True 1-In, 1-Out): strict per-diff LOC budget (refactor/chore/perf <= 0 net LOC; fix/feat <= +15 net active LOC) + vulture/knip dead-code scan.
+  - Step 3 (Simplify > Optimize, Kill 35 Paths): complexipy Rust cognitive complexity guard (<=25 per added/modified fn), zero silent swallow catches, jscpd duplicate-block check, and Software Idiot Index X-Ray.
+  - Step 4 (Accelerate Cycle Time): <3s deterministic check + requires hyperfine/measured timing on perf claims.
+  - Step 5 (Automate Last): earn-your-automation readiness check (`can-automate`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SKIP_DIRS = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv",
+    "archive", "dist", "build", ".claude", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+})
+CODE_EXTS = frozenset({".py", ".js", ".cjs", ".mjs", ".ts", ".tsx"})
+WHY_RE = re.compile(r"\bWHY-[123]\b", re.IGNORECASE)
+NET_NEG_PREFIX_RE = re.compile(r"^\s*(?:refactor|chore|cleanup|prune)\b", re.IGNORECASE)
+PERF_PREFIX_RE = re.compile(r"^\s*perf\b", re.IGNORECASE)
+BRANCH_TOKEN_RE = re.compile(r"\b(?:if|elif|else|for|while|except|catch|case)\b|\?\s*[^:?]+\s*:")
+ENV_TOKEN_RE = re.compile(r"\b(?:os\.environ|os\.getenv|process\.env)\b")
+SILENT_SWALLOW_RE = re.compile(
+    r"(?:except\s*(?:Exception|BaseException)?\s*:\s*pass\b|catch\s*(?:\([^)]*\))?\s*\{\s*\})"
+)
+
+MAX_FIX_NET_ACTIVE_LOC = 15
+MAX_FOCUSED_FILES = 6
+MAX_COGNITIVE_COMPLEXITY = 25
+
+
+def _tool(name: str) -> str | None:
+    return shutil.which(name, path=f"/home/ubuntu/.local/bin:/home/ubuntu/bin:{os.environ.get('PATH', '/usr/bin:/bin')}")
+
+
+def _run(cmd: list[str], cwd: Path, timeout: float = 20.0) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout, check=False)
+        return p.returncode, ((p.stdout or "") + ("\n" + p.stderr if p.stderr else "")).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+
+
+def _is_test_path(rel: str) -> bool:
+    norm = rel.replace("\\", "/").lstrip("/")
+    name = Path(norm).name.lower()
+    return (
+        "/tests/" in f"/{norm}"
+        or norm.startswith(("tests/", "trial/tests/", "acceptance/"))
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def _resolve_base(wt: Path, base_ref: str) -> str:
+    rc, mb = _run(["git", "merge-base", "HEAD", base_ref], cwd=wt, timeout=10.0)
+    if rc == 0 and mb.strip():
+        return mb.strip().splitlines()[0]
+    return base_ref
+
+
+def collect_diff_facts(wt: Path, base_ref: str = "origin/main") -> dict[str, Any]:
+    base = _resolve_base(wt, base_ref)
+    rc, numstat = _run(["git", "diff", "--numstat", base], cwd=wt, timeout=15.0)
+    files: list[str] = []
+    active_adds = active_dels = test_adds = test_dels = 0
+    if rc == 0:
+        for ln in numstat.splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                a, d, rel = int(parts[0]), int(parts[1]), parts[2].strip()
+                files.append(rel)
+                if _is_test_path(rel):
+                    test_adds += a
+                    test_dels += d
+                else:
+                    active_adds += a
+                    active_dels += d
+
+    _, untracked = _run(["git", "ls-files", "--others", "--exclude-standard"], cwd=wt, timeout=10.0)
+    for rel in untracked.splitlines():
+        rel = rel.strip()
+        if not rel:
+            continue
+        p = wt / rel
+        if p.is_file() and not p.is_symlink():
+            n = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+            files.append(rel)
+            if _is_test_path(rel):
+                test_adds += n
+            else:
+                active_adds += n
+
+    _, raw_diff = _run(["git", "diff", "-U0", base], cwd=wt, timeout=15.0)
+    added_lines: list[str] = [
+        ln[1:] for ln in raw_diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    return {
+        "files": sorted(set(files)),
+        "active_adds": active_adds,
+        "active_dels": active_dels,
+        "net_active_loc": active_adds - active_dels,
+        "test_adds": test_adds,
+        "test_dels": test_dels,
+        "net_total_loc": (active_adds + test_adds) - (active_dels + test_dels),
+        "added_lines": added_lines,
+    }
+
+
+def check_diff(
+    wt: Path,
+    *,
+    title: str = "",
+    base_ref: str = "origin/main",
+    max_fix_net_loc: int = MAX_FIX_NET_ACTIVE_LOC,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Run SpaceX Steps 1-4 checks on a working tree diff in <3 seconds."""
+    t0 = time.time()
+    facts = collect_diff_facts(wt, base_ref=base_ref)
+    files: list[str] = facts["files"]
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not files:
+        return False, ["SpaceX Gate: empty diff (0 changed files)."], facts
+
+    # Step 1: Less-dumb requirements (WHY-1/2/3 + single-concern scope)
+    if title and not WHY_RE.search(title):
+        errors.append("Step 1 (WHY Gate): title must state WHY-1 (reliability/speed), WHY-2 (hard-edit 27B/adapter), or WHY-3 (studio proof).")
+    if len(files) > MAX_FOCUSED_FILES and facts["net_total_loc"] > 0:
+        errors.append(
+            f"Step 1 (Single-Concern Scope): touches {len(files)} files with net +{facts['net_total_loc']} LOC "
+            f"(max {MAX_FOCUSED_FILES} files unless net-negative deletion)."
+        )
+
+    # Step 2: True One-In, One-Out per-diff policy + dead-code scan
+    net_active = facts["net_active_loc"]
+    net_total = facts["net_total_loc"]
+    if title and NET_NEG_PREFIX_RE.search(title) and net_active > 0:
+        errors.append(
+            f"Step 2 (Delete First): refactor/chore PR grew active code by +{net_active} LOC "
+            f"(+{facts['active_adds']}/-{facts['active_dels']}). Refactors must be net <= 0 active LOC."
+        )
+    elif net_active > max_fix_net_loc:
+        errors.append(
+            f"Step 2 (One-In, One-Out): diff adds net +{net_active} active LOC "
+            f"(+{facts['active_adds']}/-{facts['active_dels']}, max +{max_fix_net_loc}). "
+            "Delete dead/redundant lines in touched files so every line in pushes bloat out."
+        )
+
+    py_active = [f for f in files if f.endswith(".py") and not _is_test_path(f) and (wt / f).is_file()]
+    ruff_bin = _tool("ruff")
+    if py_active and ruff_bin:
+        rc_r, out_r = _run([ruff_bin, "check", "--select", "F401,F811,F841", "--quiet", *py_active], cwd=wt, timeout=15.0)
+        if rc_r != 0 and out_r:
+            hits_r = [ln.strip() for ln in out_r.splitlines() if ln.strip()][:5]
+            if hits_r:
+                errors.append("Step 2 (Dead Imports/Locals via ruff): " + "; ".join(hits_r))
+
+    vulture_bin = _tool("vulture")
+    if py_active and vulture_bin:
+        rc_v, out_v = _run([vulture_bin, *py_active, "--min-confidence", "80"], cwd=wt, timeout=15.0)
+        if rc_v != 0 and out_v:
+            hits = [ln.strip() for ln in out_v.splitlines() if ln.strip()][:5]
+            if hits:
+                errors.append("Step 2 (Dead Python Code via vulture): " + "; ".join(hits))
+
+    # Step 3: Simplify > Optimize (Kill 35-path branching + silent swallows + cognitive complexity)
+    swallows = [ln.strip() for ln in facts["added_lines"] if SILENT_SWALLOW_RE.search(ln)]
+    if swallows:
+        errors.append(
+            f"Step 3 (No Silent Patch Crutches): found {len(swallows)} silent exception swallow(s) "
+            f"({swallows[0][:80]}). Fail loud or handle the exact expected error."
+        )
+
+    cpx_bin = _tool("complexipy")
+    if py_active and cpx_bin:
+        rc_c, out_c = _run(
+            [cpx_bin, *py_active, "--max-complexity-allowed", str(MAX_COGNITIVE_COMPLEXITY), "--quiet"],
+            cwd=wt,
+            timeout=15.0,
+        )
+        if rc_c != 0:
+            warnings.append(
+                f"Step 3 (Cognitive Complexity > {MAX_COGNITIVE_COMPLEXITY}): simplify nested if/else paths:\n{out_c[:400]}"
+            )
+
+    # Step 4: Cycle-time & perf proof discipline
+    if title and PERF_PREFIX_RE.search(title) and net_active > 10:
+        warnings.append("Step 4 (Cycle Time): perf PR adds >10 active LOC; verify speedup with hyperfine --warmup 2 --runs 5.")
+
+    facts["elapsed_ms"] = round((time.time() - t0) * 1000.0, 1)
+    facts["warnings"] = warnings
+    facts["net_summary"] = f"active={net_active:+d}L total={net_total:+d}L files={len(files)}"
+    return len(errors) == 0, errors, facts
+
+
+def compute_idiot_index(repo: Path, leased: set[str] | None = None) -> dict[str, Any]:
+    """SpaceX Software Idiot Index X-Ray: rank files by bloat/branch ratio + run vulture/knip/jscpd."""
+    t0 = time.time()
+    blocked = {p.replace("\\", "/").lstrip("/") for p in (leased or set())}
+    scored: list[dict[str, Any]] = []
+
+    for root_dir, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and (not d.startswith(".") or d == ".github")]
+        for fn in filenames:
+            ext = Path(fn).suffix.lower()
+            if ext not in CODE_EXTS:
+                continue
+            full = Path(root_dir) / fn
+            rel = str(full.relative_to(repo)).replace("\\", "/")
+            if rel in blocked or _is_test_path(rel):
+                continue
+            try:
+                text = full.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            loc = len(lines)
+            if loc < 40:
+                continue
+            branches = len(BRANCH_TOKEN_RE.findall(text))
+            envs = len(ENV_TOKEN_RE.findall(text))
+            branch_density = branches / max(1, loc)
+            # Idiot Index: pure straight-line 50L module ~ 1.0; 350L branch-heavy knob-ridden module ~ 12-25+
+            idiot_idx = round((loc / 80.0) * (1.0 + 4.0 * branch_density) * (1.0 + 0.25 * envs), 2)
+            scored.append({
+                "file": rel,
+                "loc": loc,
+                "branches": branches,
+                "env_knobs": envs,
+                "idiot_index": idiot_idx,
+            })
+
+    scored.sort(key=lambda x: x["idiot_index"], reverse=True)
+
+    dead_py: list[str] = []
+    vulture_bin = _tool("vulture")
+    if vulture_bin:
+        targets = [d for d in ("ops/world4d", "ops/unified-hub", "ops/dev", "ops/fleet") if (repo / d).is_dir()]
+        if targets:
+            _, out_v = _run([vulture_bin, *targets, "--min-confidence", "90"], cwd=repo, timeout=20.0)
+            for ln in out_v.splitlines():
+                f_rel = ln.split(":", 1)[0].strip()
+                if f_rel and f_rel not in blocked:
+                    dead_py.append(ln.strip())
+
+    dup_summary = ""
+    jscpd_bin = _tool("jscpd")
+    if jscpd_bin:
+        targets = [d for d in ("trial/studio", "trial/edits", "ops/world4d") if (repo / d).is_dir()]
+        if targets:
+            _, out_j = _run(
+                [jscpd_bin, *targets, "--min-lines", "12", "--min-tokens", "90", "--reporters", "consoleFull", "--silent"],
+                cwd=repo,
+                timeout=25.0,
+            )
+            if out_j:
+                dup_summary = " ".join(out_j.splitlines()[-3:]).strip()[:240]
+
+    budget_path = repo / "ops" / "dev" / "bloat_budget.json"
+    budget = {}
+    if budget_path.is_file():
+        try:
+            budget = json.loads(budget_path.read_text(encoding="utf-8")).get("metrics") or {}
+        except ValueError:
+            budget = {}
+
+    return {
+        "repo_budget": budget,
+        "top_idiot_index": scored[:12],
+        "dead_python_90pct": dead_py[:15],
+        "duplication_tail": dup_summary,
+        "elapsed_ms": round((time.time() - t0) * 1000.0, 1),
+    }
+
+
+def can_automate(repo: Path, pause_file: Path) -> tuple[bool, list[str]]:
+    """Step 5 Gate: only allow unattended automation when Steps 1-4 are clean and unpaused."""
+    reasons: list[str] = []
+    if pause_file.is_file():
+        reasons.append(f"Paused via {pause_file.name}: {pause_file.read_text(encoding='utf-8', errors='replace').strip()[:120]}")
+    ratchet = repo / "ops" / "dev" / "bloat_budget_ratchet.py"
+    if ratchet.is_file():
+        rc, out = _run([sys.executable, str(ratchet), "--check"], cwd=repo, timeout=30.0)
+        if rc != 0:
+            reasons.append(f"Step 2 bloat_budget_ratchet failing: {out[-200:]}")
+    rc_st, st_out = _run(["git", "status", "--porcelain"], cwd=repo, timeout=10.0)
+    if rc_st == 0 and st_out.strip():
+        reasons.append("Main worktree has uncommitted files; clean before Step 5 automation.")
+    return len(reasons) == 0, reasons
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="SpaceX 5-Step & One-In, One-Out Anti-Bloat Guard.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_chk = sub.add_parser("check", help="Check a worktree diff against SpaceX Steps 1-4 & One-In, One-Out")
+    p_chk.add_argument("--worktree", default=".")
+    p_chk.add_argument("--title", default="")
+    p_chk.add_argument("--base", default="origin/main")
+    p_chk.add_argument("--max-fix-net-loc", type=int, default=MAX_FIX_NET_ACTIVE_LOC)
+
+    p_xr = sub.add_parser("xray", help="Compute Software Idiot Index + dead-code & duplication X-Ray")
+    p_xr.add_argument("--repo", default="/home/ubuntu/github-repos/your-repo")
+    p_xr.add_argument("--leased", default="", help="Comma-separated leased paths to exclude")
+
+    p_auto = sub.add_parser("can-automate", help="Step 5 readiness check")
+    p_auto.add_argument("--repo", default="/home/ubuntu/github-repos/your-repo")
+    p_auto.add_argument("--pause-file", default="/home/ubuntu/jatin-runs/FACTORY_PAUSED")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "check":
+        ok, errs, facts = check_diff(
+            Path(args.worktree).resolve(),
+            title=args.title,
+            base_ref=args.base,
+            max_fix_net_loc=args.max_fix_net_loc,
+        )
+        print(json.dumps({"ok": ok, "errors": errs, "facts": {k: v for k, v in facts.items() if k != "added_lines"}}, indent=2))
+        return 0 if ok else 1
+
+    if args.cmd == "xray":
+        leased = {x.strip() for x in args.leased.split(",") if x.strip()}
+        print(json.dumps(compute_idiot_index(Path(args.repo).resolve(), leased=leased), indent=2))
+        return 0
+
+    ok, reasons = can_automate(Path(args.repo).resolve(), Path(args.pause_file))
+    print(json.dumps({"can_automate": ok, "reasons": reasons}, indent=2))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1307 @@
+#!/usr/bin/env python3
+"""Multi-profile parallel Claude Code orchestrator for Jatin (v4 hardened).
+
+Combines git worktrees + tmux + dynamic per-worker ports + official
+CLAUDE_CONFIG_DIR multi-profile load balancing while inheriting all
+YourOrg hooks and fleet-agent-bus file leases.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import pty
+import pwd
+import re
+import select
+import shlex
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unicodedata
+from pathlib import Path
+
+GUARDRAILS = (
+    "Follow AGENTS.md, CODEOWNERS, and the Founder 3-Rule Filter (1. High ceiling for impact, 2. Craft we personally love, 3. Ruthlessly build and sell TODAY). "
+    "Keep changes small and simple (SpaceX 5-step, 1-in 1-out), zero em dashes, zero AI attribution, "
+    "run `/home/ubuntu/bin/jatin-spacex-guard check`, `preflight_gate.py pr`, local tests + `fast_lint.py`, "
+    "prove 0.0 outside-mask drift with visual proof for any visual/VFX change, "
+    "and never commit/push directly to main. "
+    "Walkie-Talkie: run `jatin-talk read` at start to avoid overlapping Jatin's other agents, "
+    "and report your finished result or blockers with `jatin-talk send --to all \"...\"`."
+)
+
+SAFE_ALLOWED_TOOLS = ",".join([
+    "Agent",
+    "Read",
+    "Glob",
+    "Grep",
+    "Edit",
+    "Write",
+    "Bash(pytest *)",
+    "Bash(python3 *)",
+    "Bash(node *)",
+    "Bash(ast-grep *)",
+    "Bash(hyperfine *)",
+    "Bash(vulture *)",
+    "Bash(shellcheck *)",
+    "Bash(fd *)",
+    "Bash(rg *)",
+    "Bash(cloc *)",
+    "Bash(ruff *)",
+    "Bash(knip *)",
+    "Bash(jscpd *)",
+    "Bash(complexipy *)",
+    "Bash(radon *)",
+    "Bash(jatin-spacex-guard *)",
+    "Bash(/home/ubuntu/bin/jatin-spacex-guard *)",
+    "Bash(jatin-talk *)",
+    "Bash(/home/ubuntu/bin/jatin-talk *)",
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(git branch*)",
+    "Bash(git rev-parse*)",
+])
+
+FORBIDDEN_SLUG_CHARS = set(";|&$`()<>\n\r\x00\\")
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+INTERPRETER_BINS = frozenset({"bash", "sh", "dash", "zsh", "python", "python3", "node", "env"})
+
+
+def get_home() -> Path:
+    h = os.environ.get("HOME", "").strip()
+    if h:
+        return Path(h)
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        return Path("/home/ubuntu")
+
+
+def get_repo() -> Path:
+    return Path(os.environ.get("JATIN_REPO") or "/home/ubuntu/github-repos/your-repo")
+
+
+def get_wt_root() -> Path:
+    override = os.environ.get("JATIN_WT_ROOT", "").strip()
+    if override:
+        return Path(override)
+    return get_repo() / ".claude" / "worktrees"
+
+
+def get_log_dir() -> Path:
+    override = os.environ.get("JATIN_LOG_DIR", "").strip()
+    if override:
+        return Path(override)
+    return get_home() / "jatin-runs"
+
+
+def get_default_claude_dir() -> Path:
+    override = os.environ.get("JATIN_DEFAULT_CLAUDE_DIR", "").strip()
+    if override:
+        return Path(override)
+    return get_home() / ".claude"
+
+
+def get_profiles_root() -> Path:
+    override = os.environ.get("JATIN_CLAUDE_PROFILES", "").strip()
+    if override:
+        return Path(override)
+    return get_home() / ".claude-profiles"
+
+
+def get_claude_bin() -> str:
+    override = os.environ.get("JATIN_CLAUDE_BIN", "").strip()
+    if override:
+        return override
+    found = shutil.which("claude")
+    if found:
+        return found
+    for cand in (Path("/usr/bin/claude"), Path("/usr/local/bin/claude"), get_home() / ".local" / "bin" / "claude"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return "claude"
+
+
+def get_talk_bin() -> str:
+    override = os.environ.get("JATIN_TALK_BIN", "").strip()
+    if override:
+        return override
+    return "/home/ubuntu/bin/jatin-talk"
+
+
+def get_wt_bin() -> str:
+    override = os.environ.get("JATIN_WT_BIN", "").strip()
+    if override:
+        return override
+    return "/home/ubuntu/.sg-harness/bin/wt.py"
+
+
+def get_tmux_bin() -> str:
+    override = os.environ.get("JATIN_TMUX_BIN", "").strip()
+    if override:
+        return override
+    return shutil.which("tmux") or "/usr/bin/tmux"
+
+
+def get_session() -> str:
+    sess = (os.environ.get("JATIN_TMUX_SESSION") or "jatin-fleet").strip()
+    if not sess or any(ch in sess for ch in (":", ".", "\n", "\r", "\x00")):
+        raise RuntimeError(f"Invalid tmux session name: {sess!r}")
+    return sess
+
+
+def tmux_base_cmd() -> list[str]:
+    cmd = [get_tmux_bin()]
+    sock = os.environ.get("JATIN_TMUX_SOCKET", "").strip()
+    if sock:
+        if "\x00" in sock or "\n" in sock or "\r" in sock:
+            raise RuntimeError(f"Invalid tmux socket name: {sock!r}")
+        cmd += ["-L", sock]
+    return cmd
+
+
+def run_split(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = 30.0,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        return 127, "", f"Command not found: {cmd[0]}"
+    except PermissionError:
+        return 126, "", f"Permission denied: {cmd[0]}"
+    except OSError as exc:
+        return 1, "", f"OS error running {cmd[0]}: {exc}"
+
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout)
+        return (
+            proc.returncode,
+            out_b.decode("utf-8", errors="replace").strip(),
+            err_b.decode("utf-8", errors="replace").strip(),
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=2.0)
+            except Exception:
+                pass
+        return 124, "", f"Timed out after {timeout}s running: {' '.join(cmd[:4])}"
+
+
+def run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = 30.0,
+) -> tuple[int, str]:
+    rc, stdout, stderr = run_split(cmd, cwd=cwd, env=env, timeout=timeout)
+    combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+    return rc, combined
+
+
+def sanitize_slug(raw: str, max_len: int = 32) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("Task name must be a string.")
+    if "\x00" in raw:
+        raise ValueError("Task name must not contain NUL bytes.")
+    if ".." in raw or raw.startswith("/") or "\\" in raw:
+        raise ValueError(f"Task name contains forbidden path traversal sequence: {raw!r}")
+    bad = [ch for ch in raw if ch in FORBIDDEN_SLUG_CHARS]
+    if bad:
+        raise ValueError(f"Task name contains forbidden shell metacharacter: {bad[0]!r}")
+    folded = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", folded.lower())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    if not cleaned:
+        raise ValueError("Task name must contain ASCII letters or digits.")
+    if len(cleaned) > max_len:
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:6]
+        prefix_len = max(1, max_len - 7)
+        prefix = cleaned[:prefix_len].rstrip("-")
+        return f"{prefix}-{digest}" if prefix else digest
+    return cleaned
+
+
+def sanitize_profile_name(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Profile name must be non-empty.")
+    if "\x00" in raw or ".." in raw or "/" in raw or "\\" in raw:
+        raise ValueError(f"Profile name contains forbidden path characters: {raw!r}")
+    bad = [ch for ch in raw if ch in FORBIDDEN_SLUG_CHARS]
+    if bad:
+        raise ValueError(f"Profile name contains forbidden shell metacharacter: {bad[0]!r}")
+    folded = unicodedata.normalize("NFKD", raw).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", folded.lower())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-_")
+    if len(cleaned) > 24:
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:6]
+        prefix = cleaned[:17].rstrip("-_")
+        cleaned = f"{prefix}-{digest}" if prefix else digest
+    if not cleaned or cleaned in {"default", "auto"} or not PROFILE_NAME_RE.match(cleaned):
+        raise ValueError("Choose a profile name like 'claude2', 'work', or 'api' (not 'default' or 'auto').")
+    return cleaned
+
+
+def make_window_name(slug: str, prefix: str = "cc", max_slug_part: int = 18) -> str:
+    if len(slug) <= max_slug_part:
+        return f"{prefix}-{slug}"
+    digest = hashlib.sha256(slug.encode("utf-8")).hexdigest()[:6]
+    head_len = max(1, max_slug_part - 7)
+    head = slug[:head_len].rstrip("-")
+    part = f"{head}-{digest}" if head else digest
+    return f"{prefix}-{part}"
+
+
+def sanitize_utf8(val: str) -> str:
+    return val.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def check_safe_regular_or_absent(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError(f"Cannot inspect {label} path {path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"Refusing unsafe non-regular {label} path (symlink/FIFO/dir/device): {path}")
+
+
+def validate_prompt(prompt: str) -> str:
+    if not isinstance(prompt, str):
+        raise ValueError("Prompt must be a non-empty string.")
+    clean = sanitize_utf8(prompt)
+    if not clean.strip():
+        raise ValueError("Prompt must be a non-empty string.")
+    if "\x00" in clean:
+        raise ValueError("Prompt must not contain NUL bytes.")
+    return clean
+
+
+def validate_single_line_arg(val: str, label: str) -> str:
+    clean = sanitize_utf8(val)
+    if any(ch in clean for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"{label} must not contain NUL or newline characters.")
+    return clean
+
+
+def validate_model_arg(val: str, label: str, allow_comma: bool = False) -> str:
+    clean = validate_single_line_arg(val, label)
+    if not clean:
+        return ""
+    if any(ch.isspace() for ch in clean):
+        raise ValueError(f"{label} must not contain whitespace: {clean!r}")
+    if any(ch in FORBIDDEN_SLUG_CHARS for ch in clean):
+        raise ValueError(f"{label} contains forbidden metacharacters: {clean!r}")
+    parts = clean.split(",") if allow_comma else [clean]
+    for part in parts:
+        if not part or part.startswith("-"):
+            raise ValueError(f"{label} must not start with '-' or contain empty entries: {clean!r}")
+    return clean
+
+
+def ensure_contained(path: Path, root: Path, label: str) -> Path:
+    root_res = root.resolve()
+    path_res = path.resolve()
+    if path_res == root_res or not path_res.is_relative_to(root_res):
+        raise RuntimeError(f"Refusing {label} path outside {root_res}: {path_res}")
+    return path
+
+
+def write_private_file(path: Path, content: str, mode: int = 0o600) -> None:
+    check_safe_regular_or_absent(path, "output")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe_content = sanitize_utf8(content)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(tmp_fd, mode)
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(safe_content)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _ensure_safe_symlink(src: Path, dst: Path) -> None:
+    if dst.is_symlink():
+        if dst.exists():
+            return
+        dst.unlink()
+        if src.exists():
+            dst.symlink_to(src)
+        return
+    if dst.exists():
+        return
+    if src.exists():
+        dst.symlink_to(src)
+
+
+def discover_profiles() -> dict[str, Path]:
+    profiles: dict[str, Path] = {"default": get_default_claude_dir()}
+    proot = get_profiles_root()
+    if proot.is_dir():
+        proot_res = proot.resolve()
+        try:
+            entries = sorted(proot.iterdir())
+        except OSError as exc:
+            print(f"Warning: could not list Claude profiles in {proot}: {exc}", file=sys.stderr)
+            return profiles
+        for entry in entries:
+            if (
+                not entry.is_symlink()
+                and entry.is_dir()
+                and not entry.name.startswith(".")
+                and entry.name not in {"default", "auto"}
+                and PROFILE_NAME_RE.match(entry.name)
+                and entry.resolve().is_relative_to(proot_res)
+            ):
+                profiles[entry.name] = entry
+    return profiles
+
+
+def is_claude_worker(
+    argv: list[str],
+    env_map: dict[str, str],
+    profile_name: str,
+    claude_bin: str = "claude",
+    default_cfg_dir: Path | None = None,
+) -> bool:
+    if not argv:
+        return False
+    exe = os.path.basename(argv[0])
+    bin_base = os.path.basename(claude_bin)
+    if bin_base in ("claude", "claude.exe", "") or bin_base in INTERPRETER_BINS:
+        expected_bins = {"claude", "claude.exe"}
+    else:
+        expected_bins = {bin_base}
+
+    args: list[str]
+    if exe in expected_bins:
+        args = argv[1:]
+    elif exe in {"python", "python3", "bash", "sh", "node"} and len(argv) >= 2 and not argv[1].startswith("-"):
+        script_arg = argv[1]
+        if bin_base and bin_base not in INTERPRETER_BINS and (
+            ("/" in claude_bin and os.path.abspath(script_arg) == os.path.abspath(claude_bin))
+            or os.path.basename(script_arg) == bin_base
+        ):
+            args = argv[2:]
+        else:
+            return False
+    else:
+        return False
+
+    pre_dash = args[: args.index("--")] if "--" in args else args
+    if "-p" not in pre_dash and "--print" not in pre_dash:
+        return False
+
+    proc_prof = env_map.get("JATIN_CLAUDE_PROFILE")
+    if profile_name == "default":
+        if proc_prof is not None:
+            return proc_prof == "default"
+        cfg = env_map.get("CLAUDE_CONFIG_DIR", "").strip()
+        if not cfg:
+            return True
+        if default_cfg_dir is not None:
+            return os.path.abspath(cfg) == os.path.abspath(str(default_cfg_dir))
+        return False
+    return proc_prof == profile_name
+
+
+def parse_ps_line(line: str) -> tuple[list[str], dict[str, str]]:
+    text = line.strip()
+    if not text:
+        return [], {}
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    if not tokens:
+        return [], {}
+
+    env_map: dict[str, str] = {}
+    idx = 0
+    # Strip optional leading env/VAR=VAL prefixes
+    if tokens[0] == "env":
+        idx = 1
+    while idx < len(tokens) and ENV_ASSIGN_RE.match(tokens[idx]):
+        k, v = tokens[idx].split("=", 1)
+        env_map[k] = v
+        idx += 1
+
+    argv = tokens[idx:]
+    # Strip trailing KEY=VAL environment tokens (e.g. from `ps e -eo args=`)
+    # scanning backwards from the end so positional args after `--` are never misread.
+    end = len(argv)
+    while end > 1 and ENV_ASSIGN_RE.match(argv[end - 1]):
+        if argv[end - 2] == "--":
+            break
+        k, v = argv[end - 1].split("=", 1)
+        env_map[k] = v
+        end -= 1
+    return argv[:end], env_map
+
+
+def count_active_from_ps_lines(
+    lines: list[str],
+    profile_name: str,
+    claude_bin: str | None = None,
+    default_cfg_dir: Path | None = None,
+) -> int:
+    cbin = claude_bin or get_claude_bin()
+    def_dir = default_cfg_dir if default_cfg_dir is not None else get_default_claude_dir()
+    active = 0
+    for ln in lines:
+        argv, env_map = parse_ps_line(ln)
+        if is_claude_worker(argv, env_map, profile_name, claude_bin=cbin, default_cfg_dir=def_dir):
+            active += 1
+    return active
+
+
+def count_active_workers(profile_name: str, claude_bin: str | None = None) -> int:
+    cbin = claude_bin or get_claude_bin()
+    def_dir = get_default_claude_dir()
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        my_pid = os.getpid()
+        active = 0
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == my_pid:
+                continue
+            try:
+                stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen != -1:
+                    after = stat_txt[rparen + 2 :].split(" ", 1)
+                    if after and after[0] == "Z":
+                        continue
+                raw_cmd = (entry / "cmdline").read_bytes()
+                if not raw_cmd:
+                    continue
+                argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+                if not argv:
+                    continue
+                raw_env = (entry / "environ").read_bytes()
+                env_map: dict[str, str] = {}
+                for item in raw_env.split(b"\x00"):
+                    if b"=" in item:
+                        k_b, v_b = item.split(b"=", 1)
+                        k = k_b.decode("utf-8", errors="replace")
+                        if k in ("JATIN_CLAUDE_PROFILE", "CLAUDE_CONFIG_DIR", "JATIN_AGENT_ID"):
+                            env_map[k] = v_b.decode("utf-8", errors="replace")
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                continue
+            if is_claude_worker(argv, env_map, profile_name, claude_bin=cbin, default_cfg_dir=def_dir):
+                active += 1
+        return active
+
+    rc, ps_out = run(["ps", "e", "-eo", "args="], timeout=10.0)
+    if rc != 0:
+        _, ps_out = run(["ps", "-eo", "args="], timeout=10.0)
+    return count_active_from_ps_lines(ps_out.splitlines(), profile_name, claude_bin=cbin, default_cfg_dir=def_dir)
+
+
+def profile_status(name: str, cfg_dir: Path) -> dict[str, object]:
+    env = os.environ.copy()
+    if name != "default":
+        env["CLAUDE_CONFIG_DIR"] = str(cfg_dir)
+    rc, stdout, stderr = run_split([get_claude_bin(), "auth", "status"], env=env, timeout=15.0)
+    out = stdout or stderr
+    logged_in = False
+    email = ""
+    tier = ""
+    if rc == 0:
+        try:
+            data = json.loads(out)
+            if isinstance(data, dict):
+                logged_in = bool(data.get("loggedIn"))
+                email = str(data.get("email") or "")
+                tier = str(data.get("planTier") or data.get("subscriptionType") or data.get("authMethod") or "")
+        except Exception:
+            logged_in = '"loggedIn": true' in out
+
+    active = count_active_workers(name)
+    quota = get_claude_quota(name, cfg_dir) if logged_in else {"ok": False}
+    return {
+        "name": name,
+        "config_dir": str(cfg_dir),
+        "logged_in": logged_in,
+        "email": email,
+        "tier": tier,
+        "active_workers": active,
+        "quota": quota,
+    }
+
+
+_CLAUDE_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;]*[A-Za-z]|[()][A-Z0-9])"
+)
+_CLAUDE_PCT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%\s*(used|remaining|left)\b", re.IGNORECASE)
+_CLAUDE_RESETS_RE = re.compile(r"Resets\s*([^\n\r·]+)", re.IGNORECASE)
+
+
+def parse_claude_usage_output(raw_text: str) -> dict[str, object]:
+    """Parse Claude Code interactive `/usage` TUI output into remaining + used percentages."""
+    txt = re.sub(r"\x1b\[(\d*)C", lambda m: " " * int(m.group(1) or "1"), raw_text or "")
+    txt = re.sub(r"\x1b\[[0-9;]*[HJKf]", "\n", txt)
+    txt = _CLAUDE_ANSI_RE.sub("", txt)
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+
+    weekly_pct: int | None = None
+    weekly_used: int | None = None
+    fiveh_pct: int | None = None
+    fiveh_used: int | None = None
+    fable_pct: int | None = None
+    fable_used: int | None = None
+    resets = ""
+
+    def _extract_near(start_idx: int) -> tuple[int | None, int | None, str]:
+        rem_v: int | None = None
+        used_v: int | None = None
+        rst_v = ""
+        for j in range(start_idx, min(len(lines), start_idx + 5)):
+            if j > start_idx and lines[j].lower().startswith("current "):
+                break
+            if rem_v is None:
+                m = _CLAUDE_PCT_RE.search(lines[j])
+                if m:
+                    num = max(0, min(100, int(round(float(m.group(1))))))
+                    kind = m.group(2).lower()
+                    if kind == "used":
+                        used_v = num
+                        rem_v = 100 - num
+                    else:
+                        rem_v = num
+                        used_v = 100 - num
+            if not rst_v:
+                mr = _CLAUDE_RESETS_RE.search(lines[j])
+                if mr:
+                    rst_v = " ".join(mr.group(1).split()).strip()
+        return rem_v, used_v, rst_v
+
+    for idx, ln in enumerate(lines):
+        low = ln.lower()
+        if "current session" in low and fiveh_pct is None:
+            fiveh_pct, fiveh_used, _ = _extract_near(idx + 1)
+        elif "current week" in low and "fable" in low and fable_pct is None:
+            fable_pct, fable_used, _ = _extract_near(idx + 1)
+        elif "current week" in low and ("all models" in low or weekly_pct is None) and "fable" not in low and "sonnet" not in low:
+            r_p, u_p, rst = _extract_near(idx + 1)
+            if r_p is not None:
+                weekly_pct, weekly_used = r_p, u_p
+                if rst and not resets:
+                    resets = rst
+
+    return {
+        "ok": weekly_pct is not None or fiveh_pct is not None,
+        "weekly_pct": weekly_pct,
+        "weekly_used_pct": weekly_used,
+        "fiveh_pct": fiveh_pct,
+        "fiveh_used_pct": fiveh_used,
+        "fable_pct": fable_pct,
+        "fable_used_pct": fable_used,
+        "resets": resets,
+    }
+
+
+def _read_claude_quota_cache(cache_path: Path, max_age_s: int) -> dict[str, object] | None:
+    try:
+        st = os.lstat(cache_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return None
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            return None
+        ts = float(data.get("ts") or 0.0)
+        age = time.time() - ts
+        if age < -5.0 or age >= float(max_age_s):
+            return None
+        if not isinstance(data.get("weekly_pct"), int):
+            return None
+        return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def probe_claude_usage_pty(name: str, cfg_dir: Path, timeout_s: float = 9.0) -> dict[str, object]:
+    """Run interactive `claude` in an isolated PTY, send `/usage`, and parse live percentages."""
+    master, slave = pty.openpty()
+    proc: subprocess.Popen[bytes] | None = None
+    buf = b""
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 75, 140, 0, 0))
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["JATIN_USAGE_PROBE"] = "1"
+        if name != "default":
+            env["CLAUDE_CONFIG_DIR"] = str(cfg_dir)
+        cwd = get_repo() if get_repo().is_dir() else get_home()
+        proc = subprocess.Popen(
+            [get_claude_bin(), "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=str(cwd),
+            env=env,
+            start_new_session=True,
+        )
+        os.close(slave)
+        slave = -1
+
+        sent = False
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            rlist, _, _ = select.select([master], [], [], 0.2)
+            if rlist:
+                try:
+                    chunk = os.read(master, 8192)
+                    if not chunk:
+                        break
+                    buf += chunk
+                except OSError:
+                    break
+            decoded = _CLAUDE_ANSI_RE.sub(" ", buf.decode("utf-8", "ignore"))
+            if "trust this folder" in decoded.lower():
+                break
+            if not sent and ("Claude Code" in decoded or "❯" in decoded or "auto mode" in decoded.lower()) and time.time() - t0 > 1.6:
+                os.write(master, b"/usage\r")
+                time.sleep(0.3)
+                os.write(master, b"\r")
+                sent = True
+            if sent and "current week" in decoded.lower() and "%" in decoded and time.time() - t0 > 4.0:
+                time.sleep(0.4)
+                while select.select([master], [], [], 0.05)[0]:
+                    try:
+                        more = os.read(master, 8192)
+                        if not more:
+                            break
+                        buf += more
+                    except OSError:
+                        break
+                break
+    except OSError:
+        pass
+    finally:
+        if slave >= 0:
+            try:
+                os.close(slave)
+            except OSError:
+                pass
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        try:
+            os.close(master)
+        except OSError:
+            pass
+
+    parsed = parse_claude_usage_output(buf.decode("utf-8", "ignore"))
+    parsed["ts"] = time.time()
+    return parsed
+
+
+def get_claude_quota(name: str, cfg_dir: Path, max_age_s: int = 300, force: bool = False) -> dict[str, object]:
+    """Read or refresh `/home/ubuntu/jatin-runs/.claude-quota-<name>.json` via `/usage`."""
+    log_dir = get_log_dir()
+    cache_path = log_dir / f".claude-quota-{name}.json"
+    if not force:
+        cached = _read_claude_quota_cache(cache_path, max_age_s=max_age_s)
+        if cached is not None:
+            return cached
+
+    # Skip interactive PTY probe against fake CLI test stubs unless explicitly enabled
+    if os.environ.get("JATIN_CLAUDE_BIN", "").strip() and os.environ.get("JATIN_ENABLE_CLAUDE_USAGE_PROBE") != "1":
+        stale = _read_claude_quota_cache(cache_path, max_age_s=86400 * 7)
+        return stale if stale is not None else {"ok": False}
+
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = log_dir / f".claude-usage-{name}.flock"
+        lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError:
+        return {"ok": False}
+
+    with os.fdopen(lfd, "a+b") as lfh:
+        try:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            stale = _read_claude_quota_cache(cache_path, max_age_s=86400)
+            return stale if stale is not None else {"ok": False}
+        try:
+            parsed = probe_claude_usage_pty(name, cfg_dir)
+            if parsed.get("ok"):
+                write_private_file(cache_path, json.dumps(parsed, indent=2) + "\n", mode=0o644)
+                return parsed
+            stale = _read_claude_quota_cache(cache_path, max_age_s=86400)
+            return stale if stale is not None else parsed
+        finally:
+            try:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def pick_profile(requested: str) -> tuple[str, Path]:
+    profiles = discover_profiles()
+    if requested != "auto":
+        if requested not in profiles:
+            raise SystemExit(f"Unknown profile '{requested}'. Known profiles: {', '.join(profiles)}")
+        return requested, profiles[requested]
+
+    statuses = [profile_status(n, p) for n, p in profiles.items()]
+    live = [s for s in statuses if s["logged_in"]]
+    if not live:
+        raise SystemExit("No logged-in Claude profiles found. Run: jatin-dispatch --list-profiles")
+    live.sort(key=lambda s: (int(s["active_workers"]), 0 if s["name"] == "default" else 1, str(s["name"])))
+    chosen = str(live[0]["name"])
+    return chosen, profiles[chosen]
+
+
+def _tmux_cwd(preferred: Path) -> Path:
+    if preferred.is_dir():
+        return preferred
+    home = get_home()
+    if home.is_dir():
+        return home
+    return Path("/")
+
+
+def ensure_session(session: str | None = None, repo: Path | None = None) -> tuple[bool, str]:
+    sess = session or get_session()
+    base = tmux_base_cmd()
+    rc, _ = run(base + ["has-session", "-t", f"={sess}"], timeout=10.0)
+    if rc == 0:
+        return True, ""
+    cwd = _tmux_cwd(repo or get_repo())
+    rc, out = run(base + ["new-session", "-d", "-s", sess, "-n", "radar", "-c", str(cwd)], timeout=10.0)
+    if rc != 0:
+        # Handle race where another process created the session simultaneously
+        rc_recheck, _ = run(base + ["has-session", "-t", f"={sess}"], timeout=10.0)
+        if rc_recheck == 0:
+            return True, ""
+        return False, out or f"tmux new-session failed with rc={rc}"
+    run(base + ["set", "-g", "mouse", "on"], timeout=5.0)
+    return True, ""
+
+
+def tmux_window_exists(session: str, win_name: str) -> bool:
+    rc, out = run(tmux_base_cmd() + ["list-windows", "-t", f"={session}", "-F", "#{window_name}"], timeout=10.0)
+    if rc != 0:
+        return False
+    return win_name in {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+
+def launch_tmux_window(session: str, win_name: str, wt_path: Path, runner_file: Path, repo: Path) -> tuple[bool, str]:
+    base = tmux_base_cmd()
+    last_err = ""
+    for _attempt in range(2):
+        ok, err = ensure_session(session, repo)
+        if not ok:
+            last_err = err
+            continue
+        rc, out = run(
+            base + ["new-window", "-t", f"={session}", "-n", win_name, "-c", str(wt_path), "--", "/bin/bash", str(runner_file)],
+            timeout=10.0,
+        )
+        if rc == 0:
+            return True, ""
+        last_err = out or f"tmux new-window failed with rc={rc}"
+    return False, last_err
+
+
+def is_lock_held(lock_file: Path) -> bool:
+    check_safe_regular_or_absent(lock_file, "lock")
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_file), flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+    return False
+
+
+def notify_talk(agent_id: str, kind: str, message: str) -> None:
+    talk_bin = get_talk_bin()
+    rc, out = run([talk_bin, "send", "--from", agent_id, "--to", "all", "--kind", kind, "--", message], timeout=10.0)
+    if rc != 0:
+        print(f"Warning: walkie-talkie notify failed ({kind}, rc={rc}): {out}", file=sys.stderr)
+
+
+def build_runner_script(
+    *,
+    lock_file: Path,
+    prompt_file: Path,
+    log_file: Path,
+    done_file: Path,
+    claude_bin: str,
+    talk_bin: str,
+    agent_id: str,
+    prof_name: str,
+    prof_dir: Path,
+    port: int,
+    model: str,
+    fallback_model: str,
+    effort: str,
+    with_mcp: bool,
+) -> str:
+    cmd_items = [
+        shlex.quote(claude_bin),
+        "-p",
+        "--effort",
+        shlex.quote(effort),
+    ]
+    if model:
+        cmd_items += ["--model", shlex.quote(model)]
+    if fallback_model:
+        cmd_items += ["--fallback-model", shlex.quote(fallback_model)]
+    if not with_mcp:
+        cmd_items += ["--strict-mcp-config", "--mcp-config", shlex.quote('{"mcpServers":{}}')]
+    cmd_items += [
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        shlex.quote(SAFE_ALLOWED_TOOLS),
+    ]
+    cmd_array = " \\\n  ".join(cmd_items)
+    cfg_export = f"export CLAUDE_CONFIG_DIR={shlex.quote(str(prof_dir))}\n" if prof_name != "default" else ""
+
+    return (
+        "#!/usr/bin/env bash\n"
+        "set -uo pipefail\n"
+        f"LOCK_FILE={shlex.quote(str(lock_file))}\n"
+        f"PROMPT_FILE={shlex.quote(str(prompt_file))}\n"
+        f"LOG_FILE={shlex.quote(str(log_file))}\n"
+        f"DONE_FILE={shlex.quote(str(done_file))}\n"
+        f"TALK_BIN={shlex.quote(talk_bin)}\n"
+        f"AGENT_ID={shlex.quote(agent_id)}\n"
+        f"PROFILE_NAME={shlex.quote(prof_name)}\n"
+        f"MODEL_LABEL={shlex.quote(model or 'default')}\n"
+        f"EFFORT={shlex.quote(effort)}\n"
+        "\n"
+        'exec 9>>"$LOCK_FILE"\n'
+        "if ! flock -n 9; then\n"
+        '  printf "Worker for %s is already running (lock held: %s)\\n" "$AGENT_ID" "$LOCK_FILE" >&2\n'
+        "  exit 73\n"
+        "fi\n"
+        'printf "%s\\n" "$$" > "$LOCK_FILE" 2>/dev/null || true\n'
+        "\n"
+        'export JATIN_AGENT_ID="$AGENT_ID"\n'
+        'export JATIN_CLAUDE_PROFILE="$PROFILE_NAME"\n'
+        f"export PORT={int(port)}\n"
+        'TALK_DIR="$(dirname "$TALK_BIN")"\n'
+        'export PATH="${TALK_DIR}:/home/ubuntu/bin:/home/ubuntu/.sg-toolchain-venv/bin:/home/ubuntu/.local/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"\n'
+        f"{cfg_export}"
+        "\n"
+        "DONE_WRITTEN=0\n"
+        "LAST_RC=1\n"
+        "write_done() {\n"
+        '  local rc="$1"\n'
+        '  if [ "$DONE_WRITTEN" -eq 1 ]; then\n'
+        "    return 0\n"
+        "  fi\n"
+        "  DONE_WRITTEN=1\n"
+        '  local tmp_done="${DONE_FILE}.tmp.$$"\n'
+        '  printf "exit_code=%s profile=%s model=%s effort=%s finished_at=%s\\n" \\\n'
+        '    "$rc" "$PROFILE_NAME" "$MODEL_LABEL" "$EFFORT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \\\n'
+        '    > "$tmp_done" 2>/dev/null || true\n'
+        '  if [ -x "$TALK_BIN" ]; then\n'
+        '    timeout 10 "$TALK_BIN" send --from "$AGENT_ID" --to all --kind done -- "Finished (rc=$rc) log=$LOG_FILE" 9>&- >/dev/null 2>&1 || true\n'
+        "  fi\n"
+        '  if [ -f "$tmp_done" ]; then\n'
+        '    mv -f "$tmp_done" "$DONE_FILE" || rm -f "$tmp_done" 2>/dev/null || true\n'
+        "  fi\n"
+        "}\n"
+        "\n"
+        "trap 'write_done 130; exit 130' INT\n"
+        "trap 'write_done 143; exit 143' TERM\n"
+        "trap 'write_done \"$LAST_RC\"' EXIT\n"
+        "\n"
+        "CMD=(\n"
+        f"  {cmd_array}\n"
+        ")\n"
+        "\n"
+        '"${CMD[@]}" 9>&- < "$PROMPT_FILE" 2>&1 | tee "$LOG_FILE" 9>&-\n'
+        "LAST_RC=${PIPESTATUS[0]}\n"
+        'write_done "$LAST_RC"\n'
+        'exit "$LAST_RC"\n'
+    )
+
+
+def add_profile(name: str, console_mode: bool = False) -> int:
+    try:
+        slug = sanitize_profile_name(name)
+        session = get_session()
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    proot = get_profiles_root()
+    default_dir = get_default_claude_dir()
+    pdir = proot / slug
+    try:
+        proot.mkdir(parents=True, exist_ok=True)
+        if pdir.is_symlink():
+            print(f"Error: refusing symlinked profile path: {pdir}", file=sys.stderr)
+            return 1
+        ensure_contained(pdir, proot, "profile")
+        if pdir.exists() and not pdir.is_dir():
+            print(f"Error: profile path exists and is not a directory: {pdir}", file=sys.stderr)
+            return 1
+        pdir.mkdir(parents=True, exist_ok=True)
+        if not os.access(pdir, os.W_OK | os.X_OK):
+            print(f"Error: profile directory is not writable: {pdir}", file=sys.stderr)
+            return 1
+        for shared in ("settings.json", "hooks", "skills", "scripts", "coordination", "CLAUDE.md"):
+            _ensure_safe_symlink(default_dir / shared, pdir / shared)
+    except (OSError, RuntimeError) as exc:
+        print(f"Error preparing profile '{slug}': {exc}", file=sys.stderr)
+        return 1
+
+    repo = get_repo()
+    ok, err = ensure_session(session, repo)
+    if not ok:
+        print(f"Error starting tmux session '{session}': {err}", file=sys.stderr)
+        return 1
+
+    win = make_window_name(slug, prefix="auth", max_slug_part=14)
+    base = tmux_base_cmd()
+    run(base + ["kill-window", "-t", f"={session}:={win}"], timeout=5.0)
+    flag = "--console" if console_mode else "--claudeai"
+    claude_bin = get_claude_bin()
+    rc, out = run(
+        base
+        + [
+            "new-window",
+            "-t",
+            f"={session}",
+            "-n",
+            win,
+            "-c",
+            str(_tmux_cwd(repo)),
+            "--",
+            "/usr/bin/env",
+            f"CLAUDE_CONFIG_DIR={pdir}",
+            claude_bin,
+            "auth",
+            "login",
+            flag,
+        ],
+        timeout=10.0,
+    )
+    if rc != 0:
+        print(f"Error launching login tmux window {session}:{win}: {out}", file=sys.stderr)
+        return 1
+
+    print(f"Prepared profile '{slug}' at {pdir} (inherited hooks + agent-bus leases).")
+    print(f"Started login in tmux window {session}:{win}. Capture link with:")
+    print(f"  tmux capture-pane -t ={session}:={win} -p | grep -v '^$'")
+    return 0
+
+
+def worker_port(slug: str) -> int:
+    digest = int(hashlib.sha256(slug.encode("utf-8")).hexdigest()[:6], 16)
+    return 3100 + (digest % 800)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Multi-profile parallel Claude Code orchestrator.")
+    ap.add_argument("name", nargs="?", help="Short task slug (e.g. studio-sample-btn)")
+    ap.add_argument("prompt", nargs="?", help="Plain-English task description for Claude Code")
+    ap.add_argument("--profile", default="auto", help="Claude profile name or 'auto' (least-busy load balancing)")
+    ap.add_argument("--model", default="", help="Claude model alias (fable, sonnet, opus) or full model id")
+    ap.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh", "max", "ultracode"), help="Reasoning effort level")
+    ap.add_argument("--fallback-model", default="", help="Comma-separated fallback models when busy (e.g. fable,sonnet)")
+    ap.add_argument("--with-mcp", action="store_true", help="Keep all MCP servers loaded (default strips unused MCP to save ~33%% tokens)")
+    ap.add_argument("--list-profiles", action="store_true", help="List all configured Claude profiles and active counts")
+    ap.add_argument("--refresh-usage", action="store_true", help="Force live `/usage` PTY refresh across logged-in Claude profiles")
+    ap.add_argument("--add-profile", metavar="NAME", help="Create a new isolated CLAUDE_CONFIG_DIR profile and start login")
+    ap.add_argument("--console", action="store_true", help="Use --console (Anthropic API billing) with --add-profile")
+    ap.add_argument("--dry-run", action="store_true", help="Print plan without creating worktree or launching Claude")
+    args = ap.parse_args(argv)
+
+    if args.refresh_usage:
+        out_map: dict[str, object] = {}
+        for name, cfg_dir in discover_profiles().items():
+            out_map[name] = get_claude_quota(name, cfg_dir, force=True)
+        print(json.dumps(out_map, indent=2))
+        return 0
+
+    if args.list_profiles:
+        for name, cfg_dir in discover_profiles().items():
+            st = profile_status(name, cfg_dir)
+            state = "LIVE" if st["logged_in"] else "NEEDS_LOGIN"
+            info = f"{st['tier']} {st['email']}".strip() or "(no login)"
+            q = st.get("quota") if isinstance(st.get("quota"), dict) else {}
+            if q and q.get("ok") and isinstance(q.get("weekly_pct"), int):
+                w_rem = q["weekly_pct"]
+                w_used = q.get("weekly_used_pct")
+                used_note = f"({w_used}% used)" if isinstance(w_used, int) else ""
+                extra = f"weekly={w_rem}%{used_note}"
+                if isinstance(q.get("fiveh_pct"), int):
+                    extra += f" 5h={q['fiveh_pct']}%"
+                elif isinstance(q.get("fable_pct"), int):
+                    extra += f" fable={q['fable_pct']}%"
+                info = f"{info} {extra}".strip()
+            print(f"- {name:10s} | {state:11s} | active={st['active_workers']} | {info} | {cfg_dir}")
+        return 0
+
+    if args.add_profile:
+        return add_profile(args.add_profile, console_mode=args.console)
+
+    if args.name is None or args.prompt is None:
+        ap.error("Provide <name> and <prompt>, or use --list-profiles / --add-profile NAME.")
+
+    try:
+        slug = sanitize_slug(args.name)
+        prompt_text = validate_prompt(args.prompt)
+        model = validate_model_arg(args.model, "--model", allow_comma=False)
+        fallback_model = validate_model_arg(args.fallback_model, "--fallback-model", allow_comma=True)
+        session = get_session()
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    prof_name, prof_dir = pick_profile(args.profile)
+    if prof_name != "default":
+        try:
+            if prof_dir.is_symlink():
+                raise RuntimeError(f"Refusing symlinked profile directory: {prof_dir}")
+            ensure_contained(prof_dir, get_profiles_root(), "profile")
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    port = worker_port(slug)
+    repo = get_repo()
+    wt_root = get_wt_root()
+    log_dir = get_log_dir()
+
+    wt_path = wt_root / slug
+    log_file = log_dir / f"{slug}.log"
+    done_file = log_dir / f"{slug}.done"
+    meta_file = log_dir / f"{slug}.meta.json"
+    prompt_file = log_dir / f"{slug}.prompt"
+    runner_file = log_dir / f"{slug}.run.sh"
+    lock_file = log_dir / f"{slug}.lock"
+    dispatch_lock_file = log_dir / f".{slug}.dispatch.lock"
+    win_name = make_window_name(slug, prefix="cc", max_slug_part=18)
+    full_prompt = f"{prompt_text}\n\nGuardrails: {GUARDRAILS}"
+
+    try:
+        ensure_contained(wt_path, wt_root, "worktree")
+        for p_item, lbl in (
+            (log_file, "log"),
+            (done_file, "done"),
+            (meta_file, "meta"),
+            (prompt_file, "prompt"),
+            (runner_file, "runner"),
+            (lock_file, "lock"),
+            (dispatch_lock_file, "dispatch-lock"),
+        ):
+            ensure_contained(p_item, log_dir, lbl)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print(f"[DRY-RUN] profile  : {prof_name} ({prof_dir})")
+        print(f"[DRY-RUN] model    : {model or '(default)'} | effort={args.effort} | lean_mcp={not args.with_mcp}")
+        print(f"[DRY-RUN] worktree : {wt_path}")
+        print(f"[DRY-RUN] port     : {port}")
+        print(f"[DRY-RUN] tmux     : {session}:{win_name}")
+        print(f"[DRY-RUN] log      : {log_file}")
+        print(f"[DRY-RUN] prompt   : {prompt_file}")
+        print(f"[DRY-RUN] runner   : {runner_file}")
+        print(f"[DRY-RUN] done     : {done_file}")
+        return 0
+
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        for p_item, lbl in (
+            (log_file, "log"),
+            (done_file, "done"),
+            (meta_file, "meta"),
+            (prompt_file, "prompt"),
+            (runner_file, "runner"),
+            (lock_file, "lock"),
+            (dispatch_lock_file, "dispatch-lock"),
+        ):
+            check_safe_regular_or_absent(p_item, lbl)
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        dispatch_fd = os.open(str(dispatch_lock_file), open_flags, 0o600)
+    except (OSError, RuntimeError) as exc:
+        print(f"Error preparing log/lock directory {log_dir}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        try:
+            fcntl.flock(dispatch_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Error: task '{slug}' is already being dispatched concurrently.", file=sys.stderr)
+            return 3
+
+        try:
+            if is_lock_held(lock_file):
+                print(f"Error: task '{slug}' is already running (active lock: {lock_file}).", file=sys.stderr)
+                return 3
+        except (OSError, RuntimeError) as exc:
+            print(f"Error checking task lock '{lock_file}': {exc}", file=sys.stderr)
+            return 1
+
+        if tmux_window_exists(session, win_name):
+            print(f"Error: task '{slug}' is already active in tmux window {session}:{win_name}.", file=sys.stderr)
+            return 3
+
+        agent_id = f"claude:{prof_name}:{slug}"
+        if wt_path.exists():
+            if not wt_path.is_dir():
+                msg = f"Worktree path exists and is not a directory: {wt_path}"
+                notify_talk(agent_id, "error", msg)
+                print(f"Error: {msg}", file=sys.stderr)
+                return 1
+        else:
+            rc, out = run([sys.executable, get_wt_bin(), "new", slug], cwd=repo, timeout=120.0)
+            if rc != 0:
+                notify_talk(agent_id, "error", f"Worktree creation failed for {slug} (rc={rc}): {out[:160]}")
+                print(f"Failed to create worktree {slug}:\n{out}", file=sys.stderr)
+                return rc
+            if not wt_path.is_dir():
+                msg = f"Worktree tool returned 0 but directory was not created: {wt_path}"
+                notify_talk(agent_id, "error", msg)
+                print(f"Error: {msg}", file=sys.stderr)
+                return 1
+            if out:
+                print(out)
+
+        try:
+            check_safe_regular_or_absent(done_file, "done")
+            done_file.unlink(missing_ok=True)
+            write_private_file(prompt_file, full_prompt, mode=0o600)
+            runner_body = build_runner_script(
+                lock_file=lock_file,
+                prompt_file=prompt_file,
+                log_file=log_file,
+                done_file=done_file,
+                claude_bin=get_claude_bin(),
+                talk_bin=get_talk_bin(),
+                agent_id=agent_id,
+                prof_name=prof_name,
+                prof_dir=prof_dir,
+                port=port,
+                model=model,
+                fallback_model=fallback_model,
+                effort=args.effort,
+                with_mcp=args.with_mcp,
+            )
+            write_private_file(runner_file, runner_body, mode=0o700)
+            write_private_file(
+                meta_file,
+                json.dumps(
+                    {
+                        "slug": slug,
+                        "profile": prof_name,
+                        "config_dir": str(prof_dir),
+                        "port": port,
+                        "worktree": str(wt_path),
+                        "window": f"{session}:{win_name}",
+                        "prompt_file": str(prompt_file),
+                        "runner_file": str(runner_file),
+                        "started_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+                        "prompt_preview": " ".join(prompt_text.split())[:160],
+                    },
+                    indent=2,
+                ),
+                mode=0o600,
+            )
+        except (OSError, RuntimeError) as exc:
+            notify_talk(agent_id, "error", f"Failed writing worker files for {slug}: {exc}")
+            print(f"Error writing worker files: {exc}", file=sys.stderr)
+            return 1
+
+        preview = " ".join(prompt_text.split())[:110]
+        ok_sess, err_sess = ensure_session(session, repo)
+        if not ok_sess:
+            notify_talk(agent_id, "error", f"Failed starting tmux session {session}: {err_sess[:160]}")
+            print(f"Failed starting tmux session '{session}': {err_sess}", file=sys.stderr)
+            return 1
+
+        notify_talk(agent_id, "start", f"Started ({model or 'default'}/{args.effort}) in {wt_path}: {preview}")
+        ok_win, err_win = launch_tmux_window(session, win_name, wt_path, runner_file, repo)
+        if not ok_win:
+            notify_talk(agent_id, "error", f"Failed launching tmux window {session}:{win_name}: {err_win[:160]}")
+            print(f"Failed launching tmux window {session}:{win_name}: {err_win}", file=sys.stderr)
+            return 1
+    finally:
+        try:
+            fcntl.flock(dispatch_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(dispatch_fd)
+
+    print(f"Dispatched Claude Code worker '{win_name}' (profile={prof_name}, PORT={port})")
+    print(f"  Worktree : {wt_path}")
+    print(f"  Log file : {log_file}")
+    print(f"  Prompt   : {prompt_file}")
+    print(f"  Status   : {done_file}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

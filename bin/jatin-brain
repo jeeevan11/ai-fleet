@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+"""Jatin Unified Cross-Chat Brain, FTS5 Memory & Self-Healing Coordinator (`jatin-brain`).
+
+SpaceX-lean (zero external servers, zero idle RAM, Python stdlib sqlite3 WAL + FTS5):
+1. Harvests live & recent human chats across ALL Antigravity accounts (GUI + ~/.agy-profiles/*)
+   and ALL Claude Code accounts (~/.claude + ~/.claude-profiles/*), plus factory workers,
+   merged PRs, and Teammate fleet-agent-bus messages.
+2. Generates a compact (<2 KB) `/home/ubuntu/jatin-runs/live-brief.md` auto-loaded by BOTH
+   Claude (`@/home/ubuntu/jatin-runs/live-brief.md` in CLAUDE.md) and Gemini (`SessionStart`
+   plugin hook + GEMINI.md), including Top 3 next-task suggestions under the 3-Rule Filter.
+3. Provides `<5ms` full-text search (`jatin-brain search <query>`), durable notes
+   (`jatin-brain remember <text>`), and full self-repair (`jatin-brain doctor --fix`).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+MODEL_SWITCH_RE = re.compile(
+    r"<USER_SETTINGS_CHANGE>\s*The user (?:changed setting `Model Selection` from [^\n]+? to|switched the model to) ([A-Za-z0-9 ()+-]+)\.",
+    re.IGNORECASE,
+)
+TAG_STRIP_RE = re.compile(r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONTEXT_SUMMARY)>", re.DOTALL)
+PROFILE_EMAILS = {
+    "personal": "account1@example.com",
+    "seo": "account2@example.com",
+    "spam365": "account3@example.com",
+}
+AUTOMATED_PROMPT_PREFIXES = (
+    "you are jatin's spacex task scout",
+    "you are an independent adversarial verifier",
+    "task: ",
+    "reply in one short friendly sentence saying: hi jatin!",
+    "run ls -d trial/studio",
+)
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get_home() -> Path:
+    return Path(os.environ.get("JATIN_REAL_HOME") or os.environ.get("HOME") or "/home/ubuntu")
+
+
+def get_repo() -> Path:
+    return Path(os.environ.get("JATIN_REPO") or (get_home() / "github-repos" / "your-repo"))
+
+
+def get_runs_dir() -> Path:
+    return Path(os.environ.get("JATIN_LOG_DIR") or (get_home() / "jatin-runs"))
+
+
+def db_path() -> Path:
+    return get_runs_dir() / "brain.sqlite3"
+
+
+def brief_path() -> Path:
+    return get_runs_dir() / "live-brief.md"
+
+
+def clean_line(text: str, max_len: int = 150) -> str:
+    s = (text or "").replace("\u2014", "--").replace("\u2013", "-")
+    s = TAG_STRIP_RE.sub(" ", s)
+    s = " ".join(s.split()).strip()
+    if len(s) > max_len:
+        return s[: max_len - 3].rstrip() + "..."
+    return s
+
+
+def fmt_ago(ts: float, now: float | None = None) -> str:
+    ref = time.time() if now is None else now
+    diff = max(0, int(ref - ts))
+    if diff < 60:
+        return f"{diff}s ago"
+    if diff < 3600:
+        return f"{diff // 60}m ago"
+    if diff < 86400:
+        return f"{diff // 3600}h ago"
+    return f"{diff // 86400}d ago"
+
+
+def is_automated_prompt(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low or low in ("/usage", "usage"):
+        return True
+    if any(low.startswith(p) for p in AUTOMATED_PROMPT_PREFIXES):
+        return True
+    if "strict engineering rules:" in low and "alignment: why-" in low:
+        return True
+    if "max-strength spacex first-principles griller" in low or "max-strength first-principles r&d griller" in low:
+        return True
+    return False
+
+
+def _connect_db() -> sqlite3.Connection:
+    get_runs_dir().mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path()), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_cache (
+            chat_key TEXT PRIMARY KEY,
+            engine TEXT NOT NULL,
+            conv_id TEXT NOT NULL,
+            mtime REAL NOT NULL,
+            is_running INTEGER NOT NULL DEFAULT 0,
+            user_text TEXT NOT NULL,
+            model_text TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            created_at TEXT NOT NULL,
+            note TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+            doc_key UNINDEXED,
+            kind,
+            title,
+            body
+        )
+        """
+    )
+    return conn
+
+
+def _upsert_fts(conn: sqlite3.Connection, doc_key: str, kind: str, title: str, body: str) -> None:
+    conn.execute("DELETE FROM memory_fts WHERE doc_key = ?", (doc_key,))
+    conn.execute(
+        "INSERT INTO memory_fts (doc_key, kind, title, body) VALUES (?, ?, ?, ?)",
+        (doc_key, kind, clean_line(title, 200), clean_line(body, 1500)),
+    )
+
+
+def _parse_agy_transcript(tpath: Path) -> tuple[bool, str, str] | None:
+    """Return (is_running, latest_user, latest_model) for human Antigravity chats."""
+    last_user = ""
+    last_model = ""
+    last_status = "DONE"
+    try:
+        size = tpath.stat().st_size
+        with open(tpath, "rb") as fh:
+            if size > 512_000:
+                fh.seek(size - 512_000)
+                fh.readline()
+            raw_lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    for ln in raw_lines:
+        if not ln.strip():
+            continue
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        last_status = str(d.get("status") or "DONE").upper()
+        typ = d.get("type")
+        content = str(d.get("content") or "")
+        if typ == "USER_INPUT" and d.get("source") == "USER_EXPLICIT":
+            m = USER_REQ_RE.search(content)
+            extracted = m.group(1) if m else content
+            cleaned = clean_line(extracted, 220)
+            if cleaned:
+                last_user = cleaned
+        elif typ == "PLANNER_RESPONSE" and content.strip():
+            first_para = next((p.strip() for p in content.splitlines() if p.strip() and not p.strip().startswith("#")), content)
+            cleaned_m = clean_line(first_para, 220)
+            if cleaned_m:
+                last_model = cleaned_m
+
+    if not last_user or is_automated_prompt(last_user):
+        return None
+    is_running = last_status not in ("DONE", "ERROR", "CANCELED", "CANCELLED")
+    return is_running, last_user, last_model
+
+
+def _parse_claude_transcript(jpath: Path) -> tuple[bool, str, str] | None:
+    """Return (is_running, latest_user, latest_model) for human Claude Code chats."""
+    # Skip isolated factory worktree sub-sessions
+    if "--claude-worktrees-" in str(jpath.parent.name):
+        return None
+    last_user = ""
+    last_model = ""
+    last_type = ""
+    try:
+        size = jpath.stat().st_size
+        with open(jpath, "rb") as fh:
+            if size > 512_000:
+                fh.seek(size - 512_000)
+                fh.readline()
+            raw_lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    for ln in raw_lines:
+        if not ln.strip():
+            continue
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        typ = str(d.get("type") or "")
+        if typ == "user":
+            msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+            raw_c = msg.get("content", "")
+            if isinstance(raw_c, list):
+                texts = [str(x.get("text") or "") for x in raw_c if isinstance(x, dict) and x.get("type") == "text"]
+                txt = " ".join(texts)
+            else:
+                txt = str(raw_c or "")
+            cleaned = clean_line(txt, 220)
+            if cleaned:
+                last_user = cleaned
+                last_type = "user"
+        elif typ == "assistant":
+            msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+            raw_c = msg.get("content", "")
+            txt = ""
+            if isinstance(raw_c, list):
+                texts = [str(x.get("text") or "") for x in raw_c if isinstance(x, dict) and x.get("type") == "text" and x.get("text")]
+                txt = " ".join(texts)
+            elif isinstance(raw_c, str):
+                txt = raw_c
+            cleaned_m = clean_line(txt, 220)
+            if cleaned_m:
+                last_model = cleaned_m
+                last_type = "assistant"
+
+    if not last_user or is_automated_prompt(last_user):
+        return None
+    is_running = (last_type == "user") and (time.time() - jpath.stat().st_mtime < 180)
+    return is_running, last_user, last_model
+
+
+def harvest_all_chats(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Incrementally scan Antigravity + Claude transcripts using mtime cache."""
+    home = get_home()
+    candidates: list[tuple[str, str, str, Path]] = []
+
+    # 1. Antigravity MacBook Remote SSH GUI (tag dynamically with inferred Google profile when quota telemetry exists)
+    gui_prof, _, gui_method = _infer_antigravity_gui_profile(get_runs_dir())
+    gui_label = f"gemini:{gui_prof}(gui)" if (gui_prof and gui_method != "default") else "gemini:gui"
+    for tp in glob.glob(str(home / ".gemini" / "antigravity" / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl")):
+        p = Path(tp)
+        cid = p.parents[2].name
+        candidates.append((f"agy:gui:{cid}", gui_label, cid, p))
+
+    # 2. Isolated Antigravity profiles (~/.agy-profiles/*)
+    for prof_dir in sorted((home / ".agy-profiles").glob("*")) if (home / ".agy-profiles").is_dir() else []:
+        if not prof_dir.is_dir() or prof_dir.is_symlink():
+            continue
+        pname = prof_dir.name
+        for sub in ("antigravity", "antigravity-cli", "antigravity-ide"):
+            pattern = str(prof_dir / ".gemini" / sub / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl")
+            for tp in glob.glob(pattern):
+                p = Path(tp)
+                cid = p.parents[2].name
+                candidates.append((f"agy:{pname}:{cid}", f"gemini:{pname}", cid, p))
+
+    # 3. Claude Code interactive sessions (~/.claude & ~/.claude-profiles/*)
+    claude_roots = [("claude:default", home / ".claude")]
+    if (home / ".claude-profiles").is_dir():
+        for cp in sorted((home / ".claude-profiles").glob("*")):
+            if cp.is_dir() and not cp.is_symlink():
+                claude_roots.append((f"claude:{cp.name}", cp))
+    for label, croot in claude_roots:
+        for jp in glob.glob(str(croot / "projects" / "*" / "*.jsonl")):
+            p = Path(jp)
+            if "--claude-worktrees-" in p.parent.name:
+                continue
+            cid = p.stem
+            candidates.append((f"{label}:{cid}", label, cid, p))
+
+    # Sort newest first and inspect top 40 most recent transcript files for speed (<25ms)
+    with_mtime: list[tuple[float, str, str, str, Path]] = []
+    for key, engine, cid, path in candidates:
+        try:
+            with_mtime.append((path.stat().st_mtime, key, engine, cid, path))
+        except OSError:
+            continue
+    with_mtime.sort(key=lambda x: x[0], reverse=True)
+
+    cached_rows = {
+        r[0]: (r[1], r[2], r[3], bool(r[4]), r[5], r[6])
+        for r in conn.execute("SELECT chat_key, engine, conv_id, mtime, is_running, user_text, model_text FROM chat_cache")
+    }
+
+    results: list[dict[str, Any]] = []
+    now = time.time()
+    dirty = False
+    for mtime, key, engine, cid, path in with_mtime[:40]:
+        cached = cached_rows.get(key)
+        if cached and abs(cached[2] - mtime) < 0.001:
+            is_run, u_txt, m_txt = cached[3], cached[4], cached[5]
+            if is_automated_prompt(u_txt):
+                continue
+        else:
+            parsed = _parse_claude_transcript(path) if engine.startswith("claude:") else _parse_agy_transcript(path)
+            if parsed is None:
+                continue
+            is_run, u_txt, m_txt = parsed
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO chat_cache (chat_key, engine, conv_id, mtime, is_running, user_text, model_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (key, engine, cid, mtime, int(is_run), u_txt, m_txt),
+            )
+            _upsert_fts(conn, f"chat:{key}", "chat", f"{engine} {cid[:8]}", f"Jatin: {u_txt} | Reply: {m_txt}")
+            dirty = True
+
+        active_now = is_run or (now - mtime < 150)
+        results.append({
+            "chat_key": key,
+            "engine": engine,
+            "conv_id": cid,
+            "mtime": mtime,
+            "ago": fmt_ago(mtime, now),
+            "active_now": active_now,
+            "user_text": u_txt,
+            "model_text": m_txt,
+        })
+
+    if dirty:
+        conn.commit()
+    return results
+
+
+def index_bus_and_metrics(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Index latest bus messages and PR metrics into FTS5 and return recent items."""
+    home = get_home()
+    bus_file = Path(os.environ.get("JATIN_BUS_LOG") or (home / ".claude" / "coordination" / "fleet" / "bus-events.jsonl"))
+    bus_msgs: list[dict[str, Any]] = []
+    if bus_file.is_file():
+        try:
+            lines = bus_file.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+            for ln in lines:
+                if not ln.strip():
+                    continue
+                d = json.loads(ln)
+                bus_msgs.append(d)
+                bid = d.get("id")
+                if bid is not None:
+                    _upsert_fts(
+                        conn,
+                        f"bus:{bid}",
+                        "bus",
+                        f"bus #{bid} {d.get('sender')}->{d.get('recipient')}",
+                        str(d.get("body") or ""),
+                    )
+        except (OSError, ValueError):
+            pass
+
+    metrics_file = get_runs_dir() / "factory-metrics.jsonl"
+    pr_metrics: list[dict[str, Any]] = []
+    if metrics_file.is_file():
+        try:
+            lines = metrics_file.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+            for ln in lines:
+                if not ln.strip():
+                    continue
+                d = json.loads(ln)
+                pr_metrics.append(d)
+                slug = str(d.get("slug") or "")
+                ts = str(d.get("ts") or "")
+                if slug:
+                    _upsert_fts(
+                        conn,
+                        f"pr:{slug}:{ts}",
+                        "pipeline",
+                        f"{d.get('status')} {slug}",
+                        f"{d.get('pr_url', '')} net_loc={d.get('net_loc', 0)} {d.get('reason', '')}",
+                    )
+        except (OSError, ValueError):
+            pass
+    conn.commit()
+    return bus_msgs, pr_metrics
+
+
+def read_quota_summary() -> list[str]:
+    """Fast (<2ms) read of cached quota files across Claude + 3 Gemini profiles."""
+    runs = get_runs_dir()
+    home = get_home()
+    cq_file = runs / ".claude-quota-default.json"
+    claude_item = "claude:default=LIVE(max_20x)"
+    if cq_file.is_file():
+        try:
+            cd = json.loads(cq_file.read_text(encoding="utf-8"))
+            cw = cd.get("weekly_pct")
+            cw_u = cd.get("weekly_used_pct")
+            cfh = cd.get("fiveh_pct")
+            cfab = cd.get("fable_pct")
+            if isinstance(cw, int):
+                u_tag = f"({cw_u}%used)" if isinstance(cw_u, int) else ""
+                tail = f"/{cfh}%5h" if isinstance(cfh, int) else (f"/{cfab}%fable" if isinstance(cfab, int) else "")
+                claude_item = f"claude:default={cw}%w{u_tag}{tail}"
+        except (OSError, ValueError):
+            pass
+    items = [claude_item]
+    agy_root = home / ".agy-profiles"
+    if agy_root.is_dir():
+        for p in sorted(agy_root.iterdir()):
+            if not p.is_dir() or p.is_symlink():
+                continue
+            cfile = runs / f".agy-quota-{p.name}.json"
+            if cfile.is_file():
+                try:
+                    d = json.loads(cfile.read_text(encoding="utf-8"))
+                    w = d.get("weekly_pct")
+                    f = d.get("fiveh_pct")
+                    items.append(f"agy:{p.name}={w if w is not None else '?'}%w/{f if f is not None else '?'}%5h")
+                    continue
+                except (OSError, ValueError):
+                    pass
+            items.append(f"agy:{p.name}=LIVE")
+    return items
+
+
+def _human_model_label(raw_model: str) -> str:
+    s = (raw_model or "").strip()
+    if not s:
+        return "Auto"
+    mapping = {
+        "gemini-4-carbon-high": "Gemini 4 Carbon (High)",
+        "gemini-4-neon-xhigh": "Gemini 4 Neon (XHigh)",
+        "gemini-4-neon-high": "Gemini 4 Neon (High)",
+        "gemini-4-neon-medium": "Gemini 4 Neon (Medium)",
+        "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen (Medium)",
+        "gemini-4-hydrogen-low": "Gemini 4 Hydrogen (Low)",
+        "claude-opus-5-5": "Claude Opus 5.5",
+        "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    }
+    return mapping.get(s.lower(), s)
+
+
+def _infer_antigravity_gui_profile(runs: Path) -> tuple[str, str, str]:
+    """Identify which Google profile is active in MacBook Antigravity GUI via sync file or 5h burst telemetry."""
+    mac_sync = runs / "mac-gui-account.json"
+    if mac_sync.is_file():
+        try:
+            md = json.loads(mac_sync.read_text(encoding="utf-8"))
+            prof = str(md.get("profile") or "").strip()
+            email = str(md.get("email") or PROFILE_EMAILS.get(prof, "")).strip()
+            if prof:
+                return prof, email, "mac_sync"
+        except (OSError, ValueError):
+            pass
+
+    quotas: dict[str, tuple[int, int]] = {}
+    for prof in ("personal", "seo", "spam365"):
+        qf = runs / f".agy-quota-{prof}.json"
+        if qf.is_file():
+            try:
+                qd = json.loads(qf.read_text(encoding="utf-8"))
+                w = qd.get("weekly_pct")
+                f = qd.get("fiveh_pct")
+                if isinstance(w, int) and isinstance(f, int):
+                    quotas[prof] = (w, f)
+            except (OSError, ValueError):
+                pass
+
+    hist_file = runs / ".gui-quota-prev.json"
+    prev: dict[str, list[int]] = {}
+    if hist_file.is_file():
+        try:
+            prev = json.loads(hist_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev = {}
+
+    dropped_prof = ""
+    best_drop = 0
+    for prof, (w, f) in quotas.items():
+        pw, pf = (prev.get(prof) or [w, f])[:2]
+        drop = max(0, pf - f) + max(0, pw - w) * 2
+        if drop > best_drop:
+            best_drop = drop
+            dropped_prof = prof
+
+    try:
+        runs.mkdir(parents=True, exist_ok=True)
+        payload = {
+            p: [w, f] for p, (w, f) in quotas.items()
+        }
+        if dropped_prof:
+            payload["_last_active_prof"] = [dropped_prof]  # type: ignore[assignment]
+        elif "_last_active_prof" in prev:
+            payload["_last_active_prof"] = prev["_last_active_prof"]
+        hist_file.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError:
+        pass
+
+    if dropped_prof:
+        return dropped_prof, PROFILE_EMAILS.get(dropped_prof, dropped_prof), "quota_delta"
+    saved_last = prev.get("_last_active_prof")
+    if isinstance(saved_last, list) and saved_last and str(saved_last[0]) in quotas:
+        p0 = str(saved_last[0])
+        return p0, PROFILE_EMAILS.get(p0, p0), "recent_quota_delta"
+
+    # Fallback: healthy (>=25% weekly) profile with lowest 5h burst (<100%) from live GUI usage
+    healthy_used = [(f, w, p) for p, (w, f) in quotas.items() if w >= 25 and f < 100]
+    if healthy_used:
+        healthy_used.sort()
+        p_pick = healthy_used[0][2]
+        return p_pick, PROFILE_EMAILS.get(p_pick, p_pick), "5h_burst_signature"
+
+    if quotas:
+        # Otherwise pick lowest-5h profile overall
+        all_sorted = sorted((f, -w, p) for p, (w, f) in quotas.items())
+        p_pick = all_sorted[0][2]
+        return p_pick, PROFILE_EMAILS.get(p_pick, p_pick), "5h_fallback"
+    return "personal", PROFILE_EMAILS["personal"], "default"
+
+
+def detect_active_gui() -> dict[str, Any]:
+    """Detect all connected GUIs (Antigravity MacBook GUI, Claude Desktop App, Interactive CLI) and active account."""
+    home = get_home()
+    runs = get_runs_dir()
+    now = time.time()
+    surfaces: list[dict[str, Any]] = []
+
+    # 1. Antigravity MacBook Remote SSH GUI
+    agy_ls_alive = False
+    ccd_procs: list[dict[str, str]] = []
+    tty_clis: list[dict[str, str]] = []
+    if Path("/proc").is_dir():
+        for pid_s in os.listdir("/proc"):
+            if not pid_s.isdigit():
+                continue
+            try:
+                raw_cmd = Path(f"/proc/{pid_s}/cmdline").read_bytes().decode("utf-8", "ignore")
+                if not raw_cmd:
+                    continue
+                argv = [x for x in raw_cmd.split("\x00") if x]
+                joined = " ".join(argv)
+            except OSError:
+                continue
+            if "agy-hub-ssh" in joined or ("antigravity" in joined and "language_server" in joined):
+                agy_ls_alive = True
+            elif "ccd-cli/" in joined:
+                mod_m = re.search(r"--model=([^\s]+)", joined)
+                sid_m = re.search(r"--(?:session-id|resume)=([0-9a-fA-F-]+)", joined)
+                ccd_procs.append({
+                    "pid": pid_s,
+                    "model": _human_model_label(mod_m.group(1) if mod_m else "claude-opus-5-5"),
+                    "session_id": sid_m.group(1) if sid_m else "",
+                })
+            elif argv and os.path.basename(argv[0]) in ("claude", "agy") and "-p" not in argv and "--print" not in joined:
+                if all(sub not in joined for sub in ("login", "auth", "usage", "models", "--help", "--version", "--strict-mcp-config")):
+                    try:
+                        tty = os.readlink(f"/proc/{pid_s}/fd/0")
+                        if "/pts/" in tty:
+                            tty_clis.append({"pid": pid_s, "tool": os.path.basename(argv[0]), "tty": tty})
+                    except OSError:
+                        pass
+
+    # Parse newest Antigravity GUI conversation for model & last activity time
+    agy_brain_glob = glob.glob(str(home / ".gemini" / "antigravity" / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl"))
+    if agy_ls_alive or agy_brain_glob:
+        newest_ts = 0.0
+        newest_cid = ""
+        gui_model = "Gemini 4"
+        if agy_brain_glob:
+            newest_p = Path(max(agy_brain_glob, key=lambda p: os.path.getmtime(p)))
+            newest_ts = newest_p.stat().st_mtime
+            newest_cid = newest_p.parents[2].name
+            try:
+                sz = newest_p.stat().st_size
+                with open(newest_p, "rb") as fh:
+                    if sz > 250_000:
+                        fh.seek(sz - 250_000)
+                        fh.readline()
+                    tail = fh.read().decode("utf-8", "replace")
+                found_switches: list[str] = []
+                found_models: list[str] = []
+                for raw_ln in tail.splitlines():
+                    raw_ln = raw_ln.strip()
+                    if not raw_ln.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(raw_ln)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("type") == "USER_INPUT":
+                        found_switches.extend(MODEL_SWITCH_RE.findall(str(ev.get("content") or "")))
+                    if isinstance(ev.get("model"), str) and ev["model"].strip():
+                        found_models.append(ev["model"].strip())
+                if found_switches:
+                    gui_model = found_switches[-1].strip()
+                elif found_models:
+                    gui_model = _human_model_label(found_models[-1])
+            except OSError:
+                pass
+        prof, email, method = _infer_antigravity_gui_profile(runs)
+        surfaces.append({
+            "surface": "Antigravity MacBook GUI (Remote SSH)",
+            "engine": "agy",
+            "profile": prof,
+            "email": email,
+            "model": gui_model,
+            "connected": agy_ls_alive,
+            "last_active_ts": newest_ts,
+            "ago": fmt_ago(newest_ts, now) if newest_ts else "idle",
+            "active_now": bool(newest_ts and (now - newest_ts) < 1500),
+            "conv_id": newest_cid[:8],
+            "detection": method,
+        })
+
+    # 2. Claude Desktop GUI (ccd Remote SSH)
+    if ccd_procs:
+        latest_ccd = ccd_procs[-1]
+        ccd_ts = 0.0
+        sid = latest_ccd["session_id"]
+        if sid:
+            matches = glob.glob(str(home / ".claude" / "projects" / "*" / f"{sid}.jsonl"))
+            if matches:
+                ccd_ts = os.path.getmtime(matches[0])
+        if not ccd_ts:
+            c_glob = [
+                p for p in glob.glob(str(home / ".claude" / "projects" / "-home-ubuntu-github-repos-your-repo" / "*.jsonl"))
+            ]
+            if c_glob:
+                ccd_ts = max(os.path.getmtime(p) for p in c_glob)
+        surfaces.append({
+            "surface": "Claude Desktop App (Remote SSH)",
+            "engine": "claude",
+            "profile": "default",
+            "email": "user@example.com",
+            "model": latest_ccd["model"],
+            "connected": True,
+            "last_active_ts": ccd_ts,
+            "ago": fmt_ago(ccd_ts, now) if ccd_ts else "connected",
+            "active_now": bool(ccd_ts and (now - ccd_ts) < 1500),
+            "conv_id": sid[:8] if sid else "",
+            "detection": "ccd_remote_proc",
+        })
+
+    # 3. Interactive SSH Terminal CLI
+    for tcli in tty_clis[:2]:
+        surfaces.append({
+            "surface": f"Interactive SSH Terminal ({tcli['tool']} on {tcli['tty']})",
+            "engine": "claude" if tcli["tool"] == "claude" else "agy",
+            "profile": "default" if tcli["tool"] == "claude" else "personal",
+            "email": "user@example.com" if tcli["tool"] == "claude" else PROFILE_EMAILS["personal"],
+            "model": "Interactive CLI",
+            "connected": True,
+            "last_active_ts": now,
+            "ago": "now",
+            "active_now": True,
+            "conv_id": f"pid:{tcli['pid']}",
+            "detection": "pts_tty",
+        })
+
+    surfaces.sort(key=lambda s: float(s.get("last_active_ts") or 0.0), reverse=True)
+    primary = surfaces[0] if surfaces else {
+        "surface": "No active GUI detected",
+        "engine": "none",
+        "profile": "",
+        "email": "",
+        "model": "",
+        "active_now": False,
+        "ago": "idle",
+    }
+    result = {
+        "updated_at": utc_now(),
+        "primary_gui": primary,
+        "connected_surfaces": surfaces,
+    }
+    try:
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "active-gui.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return result
+
+
+def compute_trajectory_forecast(
+    repo: Path,
+    bus_msgs: list[dict[str, Any]],
+    quotas: list[str],
+    leased_count: int = 0,
+) -> dict[str, Any]:
+    """Predict Teammate's trajectory, collision zones, and our best intercept moves from hard git + bus signals."""
+    teammate_commits: list[dict[str, Any]] = []
+    dir_counts: dict[str, int] = {}
+
+    if repo.is_dir():
+        try:
+            proc = subprocess.run(
+                ["git", "log", "origin/main", "-n", "24", "--name-only", "--format=COMMIT|%ct|%an|%s"],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            if proc.returncode != 0:
+                proc = subprocess.run(
+                    ["git", "log", "HEAD", "-n", "24", "--name-only", "--format=COMMIT|%ct|%an|%s"],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                    check=False,
+                )
+            cur: dict[str, Any] | None = None
+            for raw in (proc.stdout or "").splitlines():
+                ln = raw.strip()
+                if not ln:
+                    continue
+                if ln.startswith("COMMIT|"):
+                    parts = ln.split("|", 3)
+                    if len(parts) == 4:
+                        author = parts[2].strip()
+                        if "teammate" in author.lower():
+                            cur = {"ts": int(parts[1]), "subject": clean_line(parts[3], 110), "files": []}
+                            teammate_commits.append(cur)
+                        else:
+                            cur = None
+                elif cur is not None and len(teammate_commits) <= 12:
+                    cur["files"].append(ln)
+                    segs = ln.split("/")
+                    top_dir = "/".join(segs[:2]) if len(segs) >= 2 else segs[0]
+                    dir_counts[top_dir] = dir_counts.get(top_dir, 0) + 1
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    now = time.time()
+    hot_dirs = [d for d, _ in sorted(dir_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]]
+    last_age_s = int(now - teammate_commits[0]["ts"]) if teammate_commits else -1
+    last_subj = teammate_commits[0]["subject"] if teammate_commits else "none"
+
+    train_keywords = ("train", "fsdp", "rl_posttrain", "pure4k", "rord", "sagemaker", "world4d")
+    recent_subjects_low = " ".join(c["subject"].lower() for c in teammate_commits[:5])
+    if leased_count > 0 or (0 <= last_age_s < 2700):
+        phase = f"ACTIVE_SPRINT (last merge {fmt_ago(teammate_commits[0]['ts'], now) if teammate_commits else 'now'}, leases={leased_count})"
+    elif 2700 <= last_age_s <= 21600 and any(k in recent_subjects_low for k in train_keywords):
+        phase = f"GPU_TRAINING_OR_EVAL_COOKING (last merge {fmt_ago(teammate_commits[0]['ts'], now)}: {last_subj[:65]})"
+    elif last_age_s > 21600:
+        phase = f"QUIET_WINDOW (last merge {fmt_ago(teammate_commits[0]['ts'], now)})"
+    else:
+        phase = "STEADY_ITERATION"
+
+    # Extract announced roadmap & unified contract from recent Teammate fleet bus messages
+    announced_next = ""
+    contract_lock = ""
+    for m in reversed(bus_msgs):
+        sender = str(m.get("sender") or "")
+        body = str(m.get("body") or "")
+        if sender == "jatin" or not body:
+            continue
+        if not contract_lock and "[COMPANY_BRAIN_SYNC" in body:
+            fb = re.search(r"forbidden=([^\s]+)", body)
+            ptr = re.search(r"pointer=([^\s]+)", body)
+            bits = []
+            if ptr:
+                bits.append(f"pointer={ptr.group(1)}")
+            if fb:
+                bits.append(f"forbidden={fb.group(1)}")
+            contract_lock = ", ".join(bits) or clean_line(body, 110)
+        if not announced_next and sender in ("coordinator", "quality", "vfx-models-lead"):
+            if any(tok in body for tok in ("->", "Our side", "Wave-", "Blind 4K", "Monday", "next")):
+                sents = [s.strip() for s in re.split(r"(?<=[.!])\s+", body) if s.strip()]
+                picked = next(
+                    (s for s in sents if any(tok in s for tok in ("->", "Our side", "Wave-", "Blind 4K", "FSDP", "Monday"))),
+                    body,
+                )
+                announced_next = clean_line(picked, 160)
+
+    hot_str = ", ".join(f"`{d}/`" for d in hot_dirs) if hot_dirs else "`ops/world4d/`, `ops/unified-hub/`"
+    intercept = (
+        "Keep `/` & `/compare` visually minimal (zero unreviewed UI buttons), ensure `trial/studio/` stays 100% aligned "
+        "with `normalized_0_1` unified 4K contract + fast >32MB uploads, and stand ready to run Blind 4K v6 vs Competitor 2.5 "
+        "forensics as soon as Teammate's current GPU wave finishes."
+    )
+
+    return {
+        "teammate_phase": phase,
+        "hot_collision_dirs": hot_dirs,
+        "hot_collision_summary": f"Stay clear of {hot_str} unless coordinated on bus; zero-collision greenfield in `trial/studio/` & `trial/tests/`.",
+        "announced_roadmap": announced_next,
+        "contract_guardrail": contract_lock,
+        "intercept_strategy": intercept,
+    }
+
+
+def compute_next_suggestions(
+    factory_state: dict[str, Any],
+    queue_items: list[dict[str, Any]],
+    bus_msgs: list[dict[str, Any]],
+    xray_data: dict[str, Any],
+) -> list[str]:
+    """Compute Top 3 concrete next moves ranked by the 3-Rule Founder Filter."""
+    suggestions: list[str] = []
+
+    # 1. Open PRs or queued buyer-facing tasks
+    open_prs = factory_state.get("open_prs") or []
+    if open_prs:
+        pr_str = ", ".join(f"#{p.get('number')} ({clean_line(str(p.get('title') or ''), 48)})" for p in open_prs[:2])
+        suggestions.append(f"Land open PR(s) {pr_str} through CI & auto-merge.")
+    elif queue_items:
+        top_q = queue_items[0]
+        suggestions.append(
+            f"Run queued priority task `{top_q.get('slug')}` ({clean_line(str(top_q.get('title') or ''), 65)}) via `jatin-factory resume`."
+        )
+
+    # 2. Latest actionable ask from Teammate's fleet on fleet-agent-bus
+    teammate_msgs = [m for m in reversed(bus_msgs) if str(m.get("sender") or "") not in ("", "jatin")]
+    if teammate_msgs:
+        latest_a = teammate_msgs[0]
+        suggestions.append(
+            f"Coordinate with Teammate's fleet (latest bus #{latest_a.get('id')} from `{latest_a.get('sender')}`: "
+            f"\"{clean_line(str(latest_a.get('body') or ''), 95)}\")."
+        )
+
+    # 3. High-impact buyer-facing Studio / /compare + Competitor 4K visual superiority
+    status = str(factory_state.get("status") or "PAUSED")
+    if status == "PAUSED":
+        suggestions.append(
+            "Ship buyer-facing Studio & `/compare` wins or run a fresh Blind 4K Fleet vs Competitor benchmark "
+            "(unpause autopilot anytime with `jatin-factory resume --builder auto` or reverse `--builder agy`)."
+        )
+    else:
+        suggestions.append(
+            "Run fresh Blind 4K Fleet vs Competitor pixel-lock forensics on Teammate's latest World4D checkpoint to surface any remaining inside-mask gaps."
+        )
+
+    # 4. SpaceX Step 2 Idiot-Index simplification target if <3 suggestions so far
+    top_targets = xray_data.get("top_idiot_index") or xray_data.get("top_targets") or []
+    for t in top_targets:
+        path = str(t.get("file") or t.get("path") or "")
+        if path.startswith("trial/"):
+            suggestions.append(
+                f"SpaceX Step 2 simplify `{path}` (Idiot Index={t.get('idiot_index')}, {t.get('loc')} LOC) with net-negative LOC."
+            )
+            break
+    if len(suggestions) < 3 and top_targets:
+        t0 = top_targets[0]
+        p0 = str(t0.get("file") or t0.get("path") or "")
+        suggestions.append(
+            f"SpaceX Step 2 simplify `{p0}` (Idiot Index={t0.get('idiot_index')}, {t0.get('loc')} LOC; coordinate on bus before editing shared ops/dev)."
+        )
+
+    return suggestions[:3]
+
+
+def build_brief_data(exclude_conv: str = "") -> dict[str, Any]:
+    conn = _connect_db()
+    try:
+        chats = harvest_all_chats(conn)
+        bus_msgs, pr_metrics = index_bus_and_metrics(conn)
+        notes = [
+            {"created_at": r[0], "note": r[1]}
+            for r in conn.execute("SELECT created_at, note FROM memories ORDER BY id DESC LIMIT 5")
+        ]
+    finally:
+        conn.close()
+
+    if exclude_conv:
+        chats = [c for c in chats if not c["conv_id"].startswith(exclude_conv)]
+
+    runs = get_runs_dir()
+    factory_state: dict[str, Any] = {}
+    if (runs / "factory-state.json").is_file():
+        try:
+            factory_state = json.loads((runs / "factory-state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            factory_state = {}
+    if (runs / "FACTORY_PAUSED").is_file():
+        factory_state["status"] = "PAUSED"
+        try:
+            factory_state["pause_reason"] = clean_line((runs / "FACTORY_PAUSED").read_text(encoding="utf-8"), 90)
+        except OSError:
+            pass
+
+    queue_items: list[dict[str, Any]] = []
+    if (runs / "factory-queue.json").is_file():
+        try:
+            raw_q = json.loads((runs / "factory-queue.json").read_text(encoding="utf-8"))
+            if isinstance(raw_q, list):
+                queue_items = raw_q
+        except (OSError, ValueError):
+            pass
+
+    xray_data: dict[str, Any] = {}
+    if (runs / "spacex-xray.json").is_file():
+        try:
+            xray_data = json.loads((runs / "spacex-xray.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+
+    quotas = read_quota_summary()
+    active_gui = detect_active_gui()
+    forecast = compute_trajectory_forecast(
+        get_repo(),
+        bus_msgs,
+        quotas,
+        leased_count=int(factory_state.get("leased_count") or 0),
+    )
+    suggestions = compute_next_suggestions(factory_state, queue_items, bus_msgs, xray_data)
+    opened_prs = [m for m in reversed(pr_metrics) if m.get("status") == "PR_OPENED"][:4]
+
+    return {
+        "updated_at": utc_now(),
+        "active_gui": active_gui,
+        "factory_state": factory_state,
+        "queue_depth": len(queue_items),
+        "quotas": quotas,
+        "forecast": forecast,
+        "active_chats": [c for c in chats if c["active_now"]][:4],
+        "recent_chats": chats[:5],
+        "recent_prs": opened_prs,
+        "latest_bus": bus_msgs[-3:],
+        "notes": notes,
+        "suggestions": suggestions,
+    }
+
+
+def render_brief_markdown(data: dict[str, Any]) -> str:
+    fs = data["factory_state"]
+    f_status = fs.get("status") or "UNKNOWN"
+    pause_note = f" ({fs.get('pause_reason')})" if f_status == "PAUSED" and fs.get("pause_reason") else ""
+    b_mode = fs.get("builder_mode") or os.environ.get("JATIN_FACTORY_BUILDER") or "auto"
+    workers = fs.get("active_workers") or {}
+    sp = fs.get("speedometer_24h") or {}
+    jsp = sp.get("jatin") or {}
+    asp = sp.get("teammate") or {}
+
+    ag = data.get("active_gui") or {}
+    pg = ag.get("primary_gui") or {}
+    other_guis = [
+        f"{s.get('surface')} ({s.get('email')}, idle {s.get('ago')})"
+        for s in (ag.get("connected_surfaces") or [])[1:]
+    ]
+    gui_line = (
+        f"`{pg.get('surface', 'Unknown')}` -> **`{pg.get('email', '')}`** (`{pg.get('engine', '')}:{pg.get('profile', '')}`, "
+        f"model=`{pg.get('model', 'Auto')}`, active `{pg.get('ago', 'now')}`)"
+    )
+    if other_guis:
+        gui_line += " | Standby GUI: " + ", ".join(other_guis)
+
+    lines = [
+        f"<!-- jatin-live-brain updated={data['updated_at']} -->",
+        f"## Jatin Shared Cross-Chat Brain ({data['updated_at']})",
+        f"- **Your Active GUI Right Now:** {gui_line}",
+        f"- **Dual-Engine Builders & Coordinators:** BOTH `Claude` AND `Gemini Ultra` (`personal`, `seo`, `spam365`) build & cross-verify symmetrically (`--builder auto|claude|agy`; current=`{b_mode}`, cushioning your active GUI account first).",
+        f"- **4-Account Fuel:** {' | '.join(data['quotas'])}",
+        f"- **24/7 Factory:** `{f_status}`{pause_note} | active_workers=`{len(workers)}/4` | queue=`{data['queue_depth']}` | open_prs=`{fs.get('open_pr_count', 0)}` | teammate_leases=`{fs.get('leased_count', 0)}`",
+        f"- **24h Scoreboard:** Jatin=`{jsp.get('merged_24h', 0)}` merged (med `{jsp.get('median_min', '?')}m`, net `{jsp.get('net_loc', 0):+d}` LOC) | Teammate=`{asp.get('merged_24h', 0)}` merged (med `{asp.get('median_min', '?')}m`, net `{asp.get('net_loc', 0):+d}` LOC)",
+    ]
+
+    if workers:
+        w_desc = ", ".join(f"`{slug}`" for slug in list(workers.keys())[:4])
+        lines.append(f"- **Active Factory Workers Right Now:** {w_desc}")
+
+    lines.append("")
+    lines.append("### What Other Chats Did Recently & Are Doing Now")
+    if data["recent_chats"]:
+        for c in data["recent_chats"]:
+            state_tag = "ACTIVE NOW" if c["active_now"] else c["ago"]
+            reply_snip = f" -> _{clean_line(c['model_text'], 100)}_" if c["model_text"] else ""
+            lines.append(
+                f"- **[{state_tag}] `{c['engine']}` (`{c['conv_id'][:8]}`):** \"{clean_line(c['user_text'], 95)}\"{reply_snip}"
+            )
+    else:
+        lines.append("- (No recent interactive chats indexed yet)")
+
+    if data["recent_prs"]:
+        pr_snips = []
+        for p in data["recent_prs"][:3]:
+            url = str(p.get("pr_url") or "")
+            num = url.rsplit("/", 1)[-1] if "/pull/" in url else p.get("slug", "?")
+            pr_snips.append(f"`#{num}` `{p.get('slug')}` (`{int(p.get('net_loc') or 0):+d}L`)")
+        lines.append(f"- **Latest Factory PRs:** {', '.join(pr_snips)}")
+
+    if data["latest_bus"]:
+        b = data["latest_bus"][-1]
+        lines.append(
+            f"- **Latest Teammate Bus (`#{b.get('id')}` `{b.get('sender')}->{b.get('recipient')}`):** {clean_line(str(b.get('body') or ''), 135)}"
+        )
+
+    if data["notes"]:
+        lines.append("- **Pinned Founder Notes:** " + " | ".join(clean_line(n["note"], 90) for n in data["notes"][:3]))
+
+    fc = data.get("forecast") or {}
+    if fc:
+        lines.append("")
+        lines.append("### Trajectory & Teammate Forecast (Next 2-12h)")
+        lines.append(f"- **Teammate Phase:** `{fc.get('teammate_phase', 'UNKNOWN')}`")
+        lines.append(f"- **Collision Forecast:** {fc.get('hot_collision_summary', '')}")
+        if fc.get("announced_roadmap"):
+            lines.append(f"- **Teammate Next Wave (Bus Signal):** {fc['announced_roadmap']}")
+        if fc.get("contract_guardrail"):
+            lines.append(f"- **Locked Unified Contract:** `{fc['contract_guardrail']}`")
+        lines.append(f"- **Our Intercept Move:** {fc.get('intercept_strategy', '')}")
+
+    lines.append("")
+    lines.append("### Suggested Next 3 High-Impact Moves (3-Rule Filter)")
+    for idx, s in enumerate(data["suggestions"], 1):
+        lines.append(f"{idx}. {s}")
+
+    return "\n".join(lines) + "\n"
+
+
+def write_live_brief(exclude_conv: str = "") -> tuple[dict[str, Any], str]:
+    data = build_brief_data(exclude_conv=exclude_conv)
+    md = render_brief_markdown(data)
+    target = brief_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".live-brief-", suffix=".md", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(md)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return data, md
+
+
+def cmd_search(query: str, limit: int = 8) -> int:
+    # Refresh index before searching
+    conn = _connect_db()
+    try:
+        harvest_all_chats(conn)
+        index_bus_and_metrics(conn)
+        tokens = [re.sub(r"[^A-Za-z0-9_]+", "", t) for t in (query or "").split()]
+        tokens = [t for t in tokens if t]
+        if not tokens:
+            print("Provide at least one alphanumeric search term.", file=sys.stderr)
+            return 1
+        fts_q = " OR ".join(f'"{t}"' for t in tokens)
+        rows = conn.execute(
+            """
+            SELECT doc_key, kind, title, snippet(memory_fts, 3, '[', ']', '...', 24)
+            FROM memory_fts
+            WHERE memory_fts MATCH ?
+            ORDER BY bm25(memory_fts)
+            LIMIT ?
+            """,
+            (fts_q, max(1, min(limit, 30))),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        print(f"No memory matches for: {query}")
+        return 0
+    for key, kind, title, snip in rows:
+        print(f"- [{kind}] {title} ({key}): {clean_line(snip, 180)}")
+    return 0
+
+
+def cmd_remember(note: str) -> int:
+    cleaned = clean_line(note, 400)
+    if not cleaned:
+        print("Empty note ignored.", file=sys.stderr)
+        return 1
+    conn = _connect_db()
+    try:
+        now_s = utc_now()
+        cur = conn.execute(
+            "INSERT INTO memories (ts, created_at, note) VALUES (?, ?, ?)",
+            (time.time(), now_s, cleaned),
+        )
+        _upsert_fts(conn, f"note:{cur.lastrowid}", "note", f"Founder note {now_s}", cleaned)
+        conn.commit()
+    finally:
+        conn.close()
+    write_live_brief()
+    print(f"Remembered across all Claude & Gemini brains: {cleaned}")
+    return 0
+
+
+def cmd_doctor(fix: bool = False) -> int:
+    home = get_home()
+    issues: list[str] = []
+    fixed: list[str] = []
+
+    if fix:
+        hygiene_bin = Path("/home/ubuntu/bin/jatin-hygiene")
+        if hygiene_bin.is_file() and os.access(hygiene_bin, os.X_OK):
+            subprocess.run([str(hygiene_bin), "--quiet"], check=False, timeout=45)
+            fixed.append("ran jatin-hygiene profile/plugin sync")
+        write_live_brief()
+        fixed.append("refreshed live-brief.md & FTS5 index")
+
+    # Verify core files and symlinks
+    checks = [
+        home / ".gemini" / "GEMINI.md",
+        home / ".claude" / "CLAUDE.md",
+        home / ".gemini" / "config" / "plugins" / "jatin-brain" / "plugin.json",
+        home / ".gemini" / "config" / "plugins" / "jatin-brain" / "hooks.json",
+        brief_path(),
+        db_path(),
+    ]
+    for p in checks:
+        if not p.exists():
+            issues.append(f"missing: {p}")
+
+    agy_root = home / ".agy-profiles"
+    if agy_root.is_dir():
+        for prof in sorted(agy_root.iterdir()):
+            if not prof.is_dir() or prof.is_symlink():
+                continue
+            for rel in (
+                ".gemini/GEMINI.md",
+                ".gemini/config/plugins/jatin-brain/plugin.json",
+            ):
+                if not (prof / rel).exists():
+                    issues.append(f"unsynced profile {prof.name}: missing {rel}")
+
+    # Automated Stale-Ref & Dashboard Contradiction Gate (prevents half-patch leftovers)
+    stale_tokens = ("bloat_budget_ratchet.py", "trial/edits")
+    for doc_p in (
+        home / ".gemini" / "GEMINI.md",
+        home / ".claude" / "CLAUDE.md",
+        home / ".gemini" / "config" / "skills" / "spacex" / "SKILL.md",
+        home / ".gemini" / "config" / "skills" / "ai-fleet" / "SKILL.md",
+    ):
+        if doc_p.is_file():
+            txt = doc_p.read_text(encoding="utf-8", errors="replace")
+            for tok in stale_tokens:
+                if tok in txt:
+                    issues.append(f"stale deleted-path reference '{tok}' in {doc_p}")
+
+    status_md = home / "jatin_daily_status.md"
+    if status_md.is_file():
+        st_txt = status_md.read_text(encoding="utf-8", errors="replace")
+        if "- **AWS:** LIVE" in st_txt and "AWS SSO" in st_txt:
+            issues.append("contradictory AWS + AWS SSO lines in jatin_daily_status.md")
+        if "`bus-daemon`: RUNNING or LEGACY" in st_txt:
+            issues.append("daemon log misclassified under Recent Claude Code Runs in jatin_daily_status.md")
+        if "MacBook GUI / Backup" in st_txt or "| Builder / Coordinator |" in st_txt:
+            issues.append("stale hardcoded GUI or Claude-only Builder label in jatin_daily_status.md")
+
+    out = {
+        "ok": len(issues) == 0,
+        "fixed": fixed,
+        "issues": issues,
+        "brief_path": str(brief_path()),
+        "db_path": str(db_path()),
+    }
+    print(json.dumps(out, indent=2))
+    return 0 if not issues else 1
+
+
+def cmd_hook_session_start() -> int:
+    """Antigravity SessionStart hook: fail-open, <0.25s, skips CLI headless sub-calls."""
+    try:
+        raw = sys.stdin.read() if not sys.stdin.isatty() else "{}"
+        payload = json.loads(raw) if raw.strip() else {}
+        tpath = str(payload.get("transcriptPath") or "")
+        conv_id = str(payload.get("conversationId") or "")
+
+        # Refresh shared brief on disk (fast <100ms) so @includes stay fresh everywhere
+        _, md = write_live_brief(exclude_conv=conv_id)
+
+        # Skip injecting extra steps into headless `agy -p` verifier/scout calls
+        if "/antigravity-cli/" in tpath:
+            print("{}")
+            return 0
+
+        msg = (
+            "[Jatin Cross-Chat Brain Auto-Loaded: Past + Present + Future Forecast]\n"
+            + md.strip()
+            + "\n\n(If Jatin's message is a greeting like 'hi', 'hey', 'status', or 'what's next', "
+            "reply concisely in easy plain words with: 1. Past & Present (what chats/workers did & are doing + fuel), "
+            "2. Teammate Trajectory Forecast (where he is heading next & how we avoid collision/intercept), and "
+            "3. Top 3 suggested next moves.)"
+        )
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}))
+        return 0
+    except Exception:
+        print("{}")
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin unified cross-chat memory & symmetric coordinator.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_b = sub.add_parser("brief", help="Refresh and print live cross-chat brief (Past + Present + Future Forecast)")
+    p_b.add_argument("--json", action="store_true")
+    p_b.add_argument("--exclude-conv", default="")
+
+    p_p = sub.add_parser("predict", help="Print evidence-based Teammate trajectory & next-12h collision/intercept forecast")
+    p_p.add_argument("--json", action="store_true")
+
+    p_g = sub.add_parser("gui", help="Detect which GUI app, account email, and model Jatin is actively using right now")
+    p_g.add_argument("--json", action="store_true")
+
+    p_s = sub.add_parser("search", help="Instant SQLite FTS5 search across all past chats, PRs, bus, and notes")
+    p_s.add_argument("query", help="Search keywords")
+    p_s.add_argument("--limit", type=int, default=8)
+
+    p_r = sub.add_parser("remember", help="Pin a durable note across all Claude & Gemini brains")
+    p_r.add_argument("note", help="Note text to remember")
+
+    p_d = sub.add_parser("doctor", help="Check and self-repair cross-account brain symlinks, plugin, and DB")
+    p_d.add_argument("--fix", action="store_true")
+
+    sub.add_parser("hook-session-start", help="Antigravity SessionStart hook handler")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "brief":
+        data, md = write_live_brief(exclude_conv=args.exclude_conv)
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(md, end="")
+        return 0
+    if args.cmd == "predict":
+        data, _ = write_live_brief()
+        fc = data.get("forecast") or {}
+        if args.json:
+            print(json.dumps(fc, indent=2))
+        else:
+            print("## Trajectory & Teammate Forecast (Next 2-12h)")
+            for k, v in fc.items():
+                print(f"- {k}: {v}")
+        return 0
+    if args.cmd == "gui":
+        g = detect_active_gui()
+        if args.json:
+            print(json.dumps(g, indent=2))
+        else:
+            pg = g["primary_gui"]
+            print(f"Active GUI : {pg['surface']} -> {pg['email']} ({pg['engine']}:{pg['profile']}) | Model: {pg['model']} | Last turn: {pg['ago']}")
+            for s in g["connected_surfaces"][1:]:
+                print(f"Standby    : {s['surface']} -> {s['email']} ({s['engine']}:{s['profile']}) | Model: {s['model']} | Last turn: {s['ago']}")
+        return 0
+    if args.cmd == "search":
+        return cmd_search(args.query, limit=args.limit)
+    if args.cmd == "remember":
+        return cmd_remember(args.note)
+    if args.cmd == "doctor":
+        return cmd_doctor(fix=args.fix)
+    if args.cmd == "hook-session-start":
+        return cmd_hook_session_start()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

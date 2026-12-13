@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+"""Jatin Apple-Grade Interactive Visual Agent Swarm Mind-Map (`jatin-map`).
+
+Serves a 24/7 Apple Freeform / VisionOS-inspired interactive Swarm Mind-Map on
+`http://127.0.0.1:8799` inside `tmux =jatin-fleet:map` (and exports CSP-safe
+self-contained HTML for inline Antigravity `<agent-embed>` chat rendering):
+- Vendored GitHub `D3.js v7` (`/vendor/d3.min.js`) + `Lucide` icons (`/vendor/lucide.min.js`)
+  with built-in pointer-drag & zoom fallback so inline chat embeds also support
+  60 FPS card dragging, trackpad zoom/pan, and flexing curved Bezier data cables.
+- Apple Watch-style circular Activity-Ring fuel meters for all 4 AI accounts.
+- Live 1-click Factory controls (`POST /api/action`: Pause/Resume, 50/50 | Claude | Gemini, Sync).
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+WATCH_PATH = Path("/home/ubuntu/bin/jatin-watch")
+BIN_DIR = Path("/home/ubuntu/bin")
+RUNS_DIR = Path(os.environ.get("JATIN_LOG_DIR") or "/home/ubuntu/jatin-runs")
+VENDOR_DIR = Path("/home/ubuntu/.jatin-kit/web-vendor")
+DEFAULT_PORT = int(os.environ.get("JATIN_MAP_PORT") or "8799")
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Jatin Swarm Mind-Map</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  __EXTRA_SCRIPTS__
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
+      letter-spacing: -0.011em;
+    }
+    .apple-glass {
+      background: color-mix(in srgb, var(--card) 86%, transparent);
+      backdrop-filter: blur(20px) saturate(180%);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .apple-pill {
+      transition: all 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .apple-pill:active {
+      transform: scale(0.96);
+    }
+    .canvas-wrap {
+      background-image: radial-gradient(color-mix(in srgb, var(--muted-foreground) 24%, transparent) 1px, transparent 1px);
+      background-size: 20px 20px;
+      touch-action: none;
+    }
+    .agent-node {
+      cursor: grab;
+      transition: filter 0.18s ease;
+    }
+    .agent-node:active {
+      cursor: grabbing;
+    }
+    .wire-click {
+      cursor: pointer;
+    }
+    @keyframes pulseGlow {
+      0%, 100% { opacity: 0.95; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(1.25); }
+    }
+    .live-pulse {
+      animation: pulseGlow 2.2s ease-in-out infinite;
+      transform-origin: center;
+    }
+  </style>
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="p-2.5 max-w-5xl mx-auto space-y-2.5 min-w-0">
+
+    <!-- Apple Floating Top Glass Bar: Brand + 4 Activity-Ring Fuel Gauges + Controls -->
+    <div class="apple-glass rounded-2xl border border-[var(--card-border)] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <span class="relative flex h-2.5 w-2.5 shrink-0">
+          <span class="animate-ping absolute inline-flex h-full w-full rounded-full opacity-75" style="background:#34c759"></span>
+          <span class="relative inline-flex rounded-full h-2.5 w-2.5" style="background:#34c759"></span>
+        </span>
+        <div class="min-w-0">
+          <div class="text-xs font-semibold tracking-tight flex flex-wrap items-center gap-1.5">
+            <span>Swarm Flow Studio</span>
+            <span id="hdr-status-pill" class="px-2 py-0.5 rounded-full text-xs font-medium border border-[var(--card-border)] bg-[var(--background)]">RUNNING</span>
+          </div>
+          <div class="text-xs text-[var(--muted-foreground)] truncate">Drag cards · Scroll or +/- to zoom · Click any cable to inspect data</div>
+        </div>
+      </div>
+
+      <!-- 4 Apple Watch-Style Activity Rings for AI Account Fuel -->
+      <div id="fuel-rings" class="flex flex-wrap items-center gap-3 text-xs tabular-nums"></div>
+    </div>
+
+    <!-- Interactive Apple Freeform Spatial Canvas -->
+    <div class="relative rounded-2xl border border-[var(--card-border)] overflow-hidden canvas-wrap bg-[var(--card)]">
+      <!-- Floating Top-Right Canvas Toolbar (Zoom / Reset / Live Controls) -->
+      <div class="absolute top-2 right-2.5 z-10 flex items-center gap-1.5">
+        <div id="web-controls" class="hidden sm:flex items-center gap-1 apple-glass rounded-full border border-[var(--card-border)] p-1 text-xs">
+          <button id="btn-toggle-factory" onclick="sendAction('toggle_pause')" class="apple-pill px-2.5 py-0.5 rounded-full font-medium bg-[var(--background)] border border-[var(--card-border)]">Pause</button>
+          <button id="btn-cycle-mode" onclick="sendAction('cycle_builder')" class="apple-pill px-2.5 py-0.5 rounded-full font-medium bg-[var(--background)] border border-[var(--card-border)]">50/50 Auto</button>
+        </div>
+        <div class="apple-glass rounded-full border border-[var(--card-border)] p-1 flex items-center gap-0.5 text-xs font-medium">
+          <button onclick="zoomStep(1.18)" title="Zoom In" class="apple-pill w-6 h-6 rounded-full flex items-center justify-center hover:bg-[var(--background)]">+</button>
+          <button onclick="zoomStep(0.84)" title="Zoom Out" class="apple-pill w-6 h-6 rounded-full flex items-center justify-center hover:bg-[var(--background)]">-</button>
+          <button onclick="resetLayout()" title="Spring Reset Layout" class="apple-pill px-2.5 h-6 rounded-full flex items-center justify-center text-xs hover:bg-[var(--background)]">Reset</button>
+        </div>
+      </div>
+
+      <!-- Floating Bottom-Left Minimal Color Key -->
+      <div class="absolute bottom-2 left-2.5 z-10 apple-glass rounded-full border border-[var(--card-border)] px-3 py-0.5 hidden sm:flex items-center gap-3 text-xs text-[var(--muted-foreground)] pointer-events-none">
+        <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full inline-block" style="background:#007aff"></span>Prompt / Claude</span>
+        <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full inline-block" style="background:#34c759"></span>Gemini / Merged</span>
+        <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full inline-block" style="background:#ff9f0a"></span>Rival Check</span>
+        <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full inline-block" style="background:#af52de"></span>Teammate Bus</span>
+      </div>
+
+      <svg id="swarm-svg" viewBox="0 0 1120 536" class="w-full h-auto block select-none" style="min-height:330px">
+        <defs>
+          <filter id="apple-shadow" x="-12%" y="-12%" width="124%" height="130%">
+            <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.12" />
+          </filter>
+          <filter id="orb-glow" x="-50%" y="-50%" width="200%" height="200%">
+            <feGaussianBlur stdDeviation="3" result="blur" />
+            <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+          </filter>
+          <marker id="arr-blue" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#007aff" />
+          </marker>
+          <marker id="arr-green" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#34c759" />
+          </marker>
+          <marker id="arr-amber" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#ff9f0a" />
+          </marker>
+          <marker id="arr-purple" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#af52de" />
+          </marker>
+          <marker id="arr-gray" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#8e8e93" />
+          </marker>
+        </defs>
+
+        <g id="viewport-g">
+          <g id="wires-g"></g>
+          <g id="orbs-g"></g>
+          <g id="nodes-g"></g>
+        </g>
+      </svg>
+    </div>
+
+    <!-- Apple Segmented Wire Selector + Frosted Inspector Sheet -->
+    <div class="apple-glass rounded-2xl border border-[var(--card-border)] p-3 space-y-2 text-xs">
+      <!-- Segmented Pill Selector -->
+      <div id="wire-segments" class="flex items-center gap-1.5 overflow-x-auto pb-0.5"></div>
+
+      <!-- Selected Link Detail Header -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <span id="insp-dot" class="inline-block w-2.5 h-2.5 rounded-full" style="background:#007aff"></span>
+          <span id="insp-from" class="font-semibold text-xs">YOU</span>
+          <span class="text-[var(--muted-foreground)] font-mono">-&gt;</span>
+          <span id="insp-to" class="font-semibold text-xs">SHARED BRAIN</span>
+          <span id="insp-state" class="px-2 py-0.5 rounded-full text-xs font-semibold" style="background:rgba(52,199,89,0.16);color:#34c759">LIVE FLOW</span>
+        </div>
+        <span id="insp-channel" class="px-2.5 py-0.5 rounded-full border border-[var(--card-border)] bg-[var(--background)] font-mono text-xs text-[var(--muted-foreground)]">PROMPT</span>
+      </div>
+
+      <div id="insp-summary" class="text-xs text-[var(--muted-foreground)]"></div>
+      <div id="insp-payload" class="px-3 py-2 rounded-xl border border-[var(--card-border)] bg-[var(--background)] font-mono text-xs leading-snug break-words"></div>
+    </div>
+  </div>
+
+  <script>
+    window.__INITIAL_GRAPH__ = __GRAPH_JSON__;
+
+    // Apple HIG Semantic Accents
+    const PALETTE = {
+      cyan:    { hex: '#007aff', soft: 'rgba(0,122,255,0.14)',   arr: 'url(#arr-blue)' },
+      blue:    { hex: '#007aff', soft: 'rgba(0,122,255,0.14)',   arr: 'url(#arr-blue)' },
+      green:   { hex: '#34c759', soft: 'rgba(52,199,89,0.15)',   arr: 'url(#arr-green)' },
+      yellow:  { hex: '#ff9f0a', soft: 'rgba(255,159,10,0.16)',  arr: 'url(#arr-amber)' },
+      magenta: { hex: '#af52de', soft: 'rgba(175,82,222,0.15)',  arr: 'url(#arr-purple)' },
+      dim:     { hex: '#8e8e93', soft: 'rgba(142,142,147,0.12)', arr: 'url(#arr-gray)' }
+    };
+
+    // Crisp Lucide / SF-Symbol 24x24 vector icon paths (1.8px rounded stroke)
+    const ICONS = {
+      laptop:  'M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16',
+      brain:   'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z M12 5v13',
+      radio:   'M4.9 19.1C1 15.2 1 8.8 4.9 4.9 M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5 M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5 M19.1 4.9C23 8.8 23 15.1 19.1 19 M12 12h.01',
+      cpu:     'M12 20v2 M12 2v2 M17 20v2 M17 2v2 M2 12h2 M2 17h2 M2 7h2 M20 12h2 M20 17h2 M20 7h2 M7 20v2 M7 2v2 M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M9 9h6v6H9z',
+      sparkles:'M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z',
+      shield:  'M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z M9 12l2 2 4-4',
+      rocket:  'M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z M12 15l-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z'
+    };
+
+    const DEFAULT_POS = {
+      you:    { x: 20,  y: 18,  w: 270, h: 98 },
+      brain:  { x: 380, y: 16,  w: 360, h: 102 },
+      teammate: { x: 830, y: 18,  w: 270, h: 98 },
+      w1:     { x: 20,  y: 206, w: 252, h: 124 },
+      w2:     { x: 296, y: 206, w: 252, h: 124 },
+      w3:     { x: 572, y: 206, w: 252, h: 124 },
+      w4:     { x: 848, y: 206, w: 252, h: 124 },
+      v1:     { x: 56,  y: 418, w: 432, h: 98 },
+      gh:     { x: 632, y: 418, w: 432, h: 98 }
+    };
+
+    let nodePos = JSON.parse(JSON.stringify(DEFAULT_POS));
+    let view = { x: 0, y: 0, k: 1 };
+    let currentGraph = window.__INITIAL_GRAPH__;
+    let selectedIdx = 0;
+
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      document.getElementById('web-controls').classList.remove('hidden');
+    }
+
+    function svgEl(tag, attrs) {
+      const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      return el;
+    }
+
+    function trunc(s, n) {
+      const str = String(s || '');
+      return str.length <= n ? str : str.slice(0, n - 1) + '…';
+    }
+
+    function applyTransform() {
+      document.getElementById('viewport-g').setAttribute(
+        'transform',
+        `translate(${view.x.toFixed(1)}, ${view.y.toFixed(1)}) scale(${view.k.toFixed(3)})`
+      );
+    }
+
+    function zoomStep(factor) {
+      const nextK = Math.max(0.65, Math.min(2.1, view.k * factor));
+      const cx = 560, cy = 268;
+      view.x = cx - ((cx - view.x) / view.k) * nextK;
+      view.y = cy - ((cy - view.y) / view.k) * nextK;
+      view.k = nextK;
+      applyTransform();
+    }
+
+    function resetLayout() {
+      const startPos = JSON.parse(JSON.stringify(nodePos));
+      const startView = { ...view };
+      const t0 = performance.now();
+      const dur = 380;
+      const interp = (a, b, t) => (window.d3 && window.d3.interpolateNumber)
+        ? window.d3.interpolateNumber(a, b)(t)
+        : (a + (b - a) * t);
+
+      function step(now) {
+        const raw = Math.min(1, (now - t0) / dur);
+        const ease = 1 - Math.pow(1 - raw, 3);
+        for (const k of Object.keys(DEFAULT_POS)) {
+          nodePos[k].x = interp(startPos[k].x, DEFAULT_POS[k].x, ease);
+          nodePos[k].y = interp(startPos[k].y, DEFAULT_POS[k].y, ease);
+        }
+        view.x = interp(startView.x, 0, ease);
+        view.y = interp(startView.y, 0, ease);
+        view.k = interp(startView.k, 1, ease);
+        applyTransform();
+        renderGraph(currentGraph);
+        if (raw < 1) requestAnimationFrame(step);
+      }
+      requestAnimationFrame(step);
+    }
+
+    function renderActivityRings(g) {
+      const f = g.fuel || {};
+      const items = [
+        { name: 'Claude',   pct: f.claude ?? 85,   color: '#007aff' },
+        { name: 'seo',      pct: f.seo ?? 99,      color: '#34c759' },
+        { name: 'personal', pct: f.personal ?? 87, color: '#34c759' },
+        { name: 'spam365',  pct: f.spam365 ?? 18,  color: '#ff9f0a' }
+      ];
+      const r = 10, circ = 2 * Math.PI * r;
+      const wrap = document.getElementById('fuel-rings');
+      wrap.innerHTML = items.map(it => {
+        const dash = ((Math.max(0, Math.min(100, it.pct)) / 100) * circ).toFixed(1);
+        return `
+          <div class="flex items-center gap-1.5" title="${it.name}: ${it.pct}% weekly fuel remaining">
+            <svg width="26" height="26" viewBox="0 0 26 26" class="-rotate-90">
+              <circle cx="13" cy="13" r="${r}" fill="none" stroke="var(--card-border)" stroke-width="3" />
+              <circle cx="13" cy="13" r="${r}" fill="none" stroke="${it.color}" stroke-width="3"
+                stroke-linecap="round" stroke-dasharray="${dash} ${circ.toFixed(1)}" />
+            </svg>
+            <div class="leading-tight">
+              <div class="text-xs font-medium">${it.name}</div>
+              <div class="text-xs text-[var(--muted-foreground)] font-mono">${it.pct}%</div>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function curveBetween(a, b, wSpec) {
+      const side = wSpec.side;
+      if (side === 'h-right') {
+        const x1 = a.x + a.w, y1 = a.y + a.h / 2;
+        const x2 = b.x - 4,   y2 = b.y + b.h / 2;
+        const mx = (x1 + x2) / 2;
+        return {
+          d: `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`,
+          x1, y1, x2, y2, lx: mx, ly: (y1 + y2) / 2 - 16
+        };
+      }
+      if (side === 'h-left') {
+        const x1 = a.x,       y1 = a.y + a.h / 2;
+        const x2 = b.x + b.w + 4, y2 = b.y + b.h / 2;
+        const mx = (x1 + x2) / 2;
+        return {
+          d: `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`,
+          x1, y1, x2, y2, lx: mx, ly: (y1 + y2) / 2 - 16
+        };
+      }
+      // Distributed multi-port vertical routing: separate exit/entry ports so 4 lane cables NEVER clump or overlap labels!
+      const outFrac = typeof wSpec.outFrac === 'number' ? wSpec.outFrac : 0.5;
+      const inFrac  = typeof wSpec.inFrac === 'number'  ? wSpec.inFrac  : 0.5;
+      const x1 = a.x + a.w * outFrac, y1 = a.y + a.h;
+      const x2 = b.x + b.w * inFrac,  y2 = b.y - 4;
+      const my = (y1 + y2) / 2;
+      // Place pill badge cleanly above target lane ('target-top') or below source lane ('source-bot') so 4 pills stay 276px apart!
+      let lx = (x1 + x2) / 2, ly = my;
+      if (wSpec.labelAnchor === 'target-top') {
+        lx = x2;
+        ly = y2 - 20;
+      } else if (wSpec.labelAnchor === 'source-bot') {
+        lx = x1;
+        ly = y1 + 22;
+      }
+      return {
+        d: `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`,
+        x1, y1, x2, y2, lx, ly
+      };
+    }
+
+    function buildSceneSpecs(g) {
+      const links = g.links || [];
+      const ws = g.workers || [];
+      const lp = g.latest_pr || {};
+
+      function findLinkIdx(prefix, fallback) {
+        const idx = links.findIndex(l => String(l.id || '').startsWith(prefix));
+        return idx >= 0 ? idx : Math.max(0, Math.min(fallback, links.length - 1));
+      }
+
+      function stepStrip(stepNum, active) {
+        if (!active) return '○Grill › ○Code › ○Test › ○Rival › ○Ship';
+        const names = ['Grill', 'Code', 'Test', 'Rival', 'Ship'];
+        return names.map((nm, i) => {
+          const n = i + 1;
+          return (n < stepNum ? '✓' : (n === stepNum ? '●' : '○')) + nm;
+        }).join(' › ');
+      }
+
+      const nodes = [
+        {
+          key: 'you', icon: 'laptop', accent: 'blue', badge: 'STEP 1',
+          title: '1. Your Chat (' + (g.gui_prof || 'Mac') + ')',
+          lines: [
+            'Open: ' + trunc(g.gui_model || 'Gemini 4', 24) + ' · 1 shared brain',
+            'Type in ANY chat -> all 4 accounts know',
+            'Prompt: "' + trunc(g.user_prompt || 'live', 28) + '"'
+          ],
+          linkIdx: findLinkIdx('you_to_brain', 0)
+        },
+        {
+          key: 'brain', icon: 'brain', accent: 'blue', badge: 'STEP 2',
+          title: '2. Task Divider & Idea Griller',
+          lines: [
+            'Splits work into 1-bug slices on DIFFERENT files',
+            'Grills bad ideas (' + (g.grill_ok ?? 0) + ' pass / ' + (g.grill_rej ?? 0) + ' blocked)',
+            'Injects: Goal + Locked Files + Delete Bloat + 4K'
+          ],
+          linkIdx: findLinkIdx('griller_and_rd', 0)
+        },
+        {
+          key: 'teammate', icon: 'radio', accent: 'magenta', badge: 'BUS #' + (g.bus_id ?? '?'),
+          title: 'Teammate Bridge & 4K R&D Lab',
+          lines: [
+            '<5s sync · Skipping ' + (g.leases ?? 0) + ' Teammate-locked files',
+            '4K R&D Lab: ' + (g.rd_papers ?? 0) + ' models · ' + (g.rd_winners ?? 0) + ' winners',
+            'Tests new papers in quarantine (0 risk)'
+          ],
+          linkIdx: findLinkIdx('brain_to_teammate', 1)
+        }
+      ];
+
+      const wires = [
+        { from: 'you',   to: 'brain',  side: 'h-right', label: 'Your Goal',      accent: 'blue',    active: true, linkIdx: findLinkIdx('you_to_brain', 0) },
+        { from: 'brain', to: 'teammate', side: 'h-right', label: '<5s Lock Sync',  accent: 'magenta', active: Boolean(g.bus_live), bidir: true, linkIdx: findLinkIdx('brain_to_teammate', 1) }
+      ];
+
+      for (let i = 0; i < 4; i++) {
+        const w = ws[i] || null;
+        const key = 'w' + (i + 1);
+        const eng = w ? String(w.engine || 'claude').toLowerCase() : (i % 2 === 0 ? 'claude' : 'agy');
+        const isC = eng === 'claude';
+        const acc = w ? (isC ? 'blue' : 'green') : 'dim';
+        const rtrIdx = findLinkIdx('router_to_w' + (i + 1), findLinkIdx('router_standby', 2));
+        const verIdx = findLinkIdx('w' + (i + 1) + '_to_verify', rtrIdx);
+
+        nodes.push({
+          key,
+          icon: isC ? 'cpu' : 'sparkles',
+          accent: acc,
+          badge: w ? ('STEP ' + (w.step_num || 2) + '/5') : 'STANDBY',
+          title: 'Lane ' + (i + 1) + ': ' + (w ? (w.builder_human || (isC ? 'Claude' : 'Gemini')) : 'Open Slot'),
+          lines: w ? [
+            'Job: ' + trunc(w.plain_job || w.slug, 29),
+            'Files: ' + trunc(w.files_short || 'studio/*', 27),
+            'Edit: ' + trunc(w.live_diff || 'editing', 21) + ' (' + (w.elapsed || 'now') + ')',
+            stepStrip(w.step_num || 2, true)
+          ] : [
+            'Waiting for next divided 1-bug slice',
+            'Files: none locked (0 token burn)',
+            'Deals 50/50 Claude & idle Geminis',
+            stepStrip(0, false)
+          ],
+          linkIdx: rtrIdx
+        });
+
+        const portFracs = [0.18, 0.39, 0.61, 0.82];
+        wires.push({
+          from: 'brain', to: key, side: 'v',
+          outFrac: portFracs[i], inFrac: 0.5, labelAnchor: 'target-top',
+          label: w ? ('Lane ' + (i + 1) + ': Task+Rules') : ('Lane ' + (i + 1) + ': Standby'),
+          accent: acc, active: Boolean(w), linkIdx: rtrIdx
+        });
+        wires.push({
+          from: key, to: 'v1', side: 'v',
+          outFrac: 0.5, inFrac: portFracs[i], labelAnchor: 'source-bot',
+          label: w ? ('Diff -> Check') : 'Idle',
+          accent: w ? 'yellow' : 'dim', active: Boolean(w), linkIdx: verIdx
+        });
+      }
+
+      const anyActive = ws.length > 0 || g.factory_status === 'RUNNING';
+      nodes.push({
+        key: 'v1', icon: 'shield', accent: anyActive ? 'yellow' : 'dim', badge: 'STEP 4',
+        title: '4. Rival AI Bug Checker & 1-In-1-Out',
+        lines: [
+          'Builder NEVER grades its own code (Claude <-> Gemini)',
+          'Blocks push on 1 bug, lazy band-aid, or code bloat',
+          'Latest #' + (lp.num ?? '?') + ': PASS (' + (lp.net_loc >= 0 ? '+' : '') + (lp.net_loc ?? 0) + ' lines)'
+        ],
+        linkIdx: findLinkIdx('w1_to_verify', Math.max(0, links.length - 2))
+      });
+
+      nodes.push({
+        key: 'gh', icon: 'rocket', accent: 'green', badge: (g.merged_24h ?? 0) + ' PRs',
+        title: '5. Live app.example.com & GitHub Shipping',
+        lines: [
+          'Safe fixes arm Auto-Merge (~4s after 4 CI checks)',
+          'UI or backend PRs HOLD merge & tag @TeammateBalbin',
+          '24h: You ' + (g.merged_24h ?? 0) + ' PRs (' + (g.median_min ?? '?') + 'm) vs Teammate ' + (g.teammate_24h ?? '?')
+        ],
+        linkIdx: findLinkIdx('verify_to_github', Math.max(0, links.length - 1))
+      });
+
+      wires.push({
+        from: 'v1', to: 'gh', side: 'h-right',
+        label: '0 Bugs -> ~4s Merge', accent: 'green', active: anyActive,
+        linkIdx: findLinkIdx('verify_to_github', Math.max(0, links.length - 1))
+      });
+
+      return { nodes, wires };
+    }
+
+    function renderWiresOnly(specs) {
+      const wiresG = document.getElementById('wires-g');
+      const orbsG = document.getElementById('orbs-g');
+      wiresG.innerHTML = '';
+      orbsG.innerHTML = '';
+
+      specs.wires.forEach((w) => {
+        const a = nodePos[w.from], b = nodePos[w.to];
+        const geom = curveBetween(a, b, w);
+        const pal = PALETTE[w.active ? w.accent : 'dim'] || PALETTE.dim;
+        const isSel = w.linkIdx === selectedIdx;
+
+        if (w.active) {
+          wiresG.appendChild(svgEl('path', {
+            d: geom.d, fill: 'none', stroke: pal.hex,
+            'stroke-width': isSel ? 7 : 5, opacity: isSel ? 0.18 : 0.08, 'stroke-linecap': 'round'
+          }));
+        }
+
+        const p = svgEl('path', {
+          d: geom.d, fill: 'none', stroke: pal.hex,
+          'stroke-width': isSel ? 2.8 : (w.active ? 2.1 : 1.3),
+          'stroke-dasharray': w.active ? 'none' : '5 5',
+          'stroke-linecap': 'round',
+          'marker-end': pal.arr,
+          opacity: w.active ? 0.94 : 0.38
+        });
+        if (w.bidir && w.active) p.setAttribute('marker-start', pal.arr);
+        wiresG.appendChild(p);
+
+        // Crisp circular anchor port dot on source box so origin of every wire is 100% obvious
+        wiresG.appendChild(svgEl('circle', {
+          cx: geom.x1, cy: geom.y1, r: w.active ? 3.6 : 2.6,
+          fill: w.active ? pal.hex : 'var(--card)',
+          stroke: pal.hex, 'stroke-width': 1.5,
+          opacity: w.active ? 0.95 : 0.45
+        }));
+
+        // Apple Pill Label on Wire
+        const pillW = Math.max(58, w.label.length * 7.1 + 16);
+        const pillG = svgEl('g', { class: 'wire-click' });
+        pillG.addEventListener('click', () => { selectedIdx = w.linkIdx; renderGraph(currentGraph); });
+        pillG.appendChild(svgEl('rect', {
+          x: geom.lx - pillW / 2, y: geom.ly - 10, width: pillW, height: 20, rx: 10,
+          fill: 'var(--card)', stroke: isSel ? pal.hex : 'var(--card-border)', 'stroke-width': isSel ? 1.6 : 1
+        }));
+        const lbl = svgEl('text', {
+          x: geom.lx, y: geom.ly + 4, 'text-anchor': 'middle',
+          fill: w.active ? 'var(--foreground)' : 'var(--muted-foreground)',
+          'font-size': '12', 'font-weight': isSel ? '600' : '500'
+        });
+        lbl.textContent = w.label;
+        pillG.appendChild(lbl);
+        wiresG.appendChild(pillG);
+
+        const hit = svgEl('path', { d: geom.d, fill: 'none', stroke: 'transparent', 'stroke-width': 18, class: 'wire-click' });
+        hit.addEventListener('click', () => { selectedIdx = w.linkIdx; renderGraph(currentGraph); });
+        wiresG.appendChild(hit);
+
+        if (w.active) {
+          const orb = svgEl('circle', { r: isSel ? 4.8 : 3.8, fill: pal.hex, filter: 'url(#orb-glow)' });
+          orb.appendChild(svgEl('animateMotion', { dur: w.bidir ? '1.7s' : '2.2s', repeatCount: 'indefinite', path: geom.d }));
+          orbsG.appendChild(orb);
+        }
+      });
+    }
+
+    function attachNodeDrag(el, key, linkIdx, specs) {
+      let dragging = false, moved = false, startX = 0, startY = 0, origX = 0, origY = 0;
+      el.addEventListener('pointerdown', (e) => {
+        e.stopPropagation();
+        dragging = true; moved = false;
+        startX = e.clientX; startY = e.clientY;
+        origX = nodePos[key].x; origY = nodePos[key].y;
+        el.setPointerCapture(e.pointerId);
+      });
+      el.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const svg = document.getElementById('swarm-svg');
+        const scaleSvg = 1120 / Math.max(300, svg.getBoundingClientRect().width);
+        const dx = ((e.clientX - startX) * scaleSvg) / view.k;
+        const dy = ((e.clientY - startY) * scaleSvg) / view.k;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) moved = true;
+        nodePos[key].x = origX + dx;
+        nodePos[key].y = origY + dy;
+        el.setAttribute('transform', `translate(${nodePos[key].x.toFixed(1)}, ${nodePos[key].y.toFixed(1)})`);
+        renderWiresOnly(specs);
+      });
+      el.addEventListener('pointerup', (e) => {
+        if (!dragging) return;
+        dragging = false;
+        try { el.releasePointerCapture(e.pointerId); } catch (_) {}
+        if (!moved) {
+          selectedIdx = linkIdx;
+          renderGraph(currentGraph);
+        }
+      });
+    }
+
+    function renderGraph(g) {
+      currentGraph = g;
+      const links = g.links || [];
+      if (selectedIdx >= links.length) selectedIdx = 0;
+
+      const fStatus = String(g.factory_status || 'STANDBY').toUpperCase();
+      const bMode = String(g.builder_mode || 'auto').toLowerCase();
+      const stPill = document.getElementById('hdr-status-pill');
+      stPill.textContent = fStatus + ' · 50/50 ' + bMode.toUpperCase();
+      stPill.style.color = fStatus === 'RUNNING' ? '#34c759' : '#ff9f0a';
+
+      const btnPause = document.getElementById('btn-toggle-factory');
+      const btnMode = document.getElementById('btn-cycle-mode');
+      if (btnPause) btnPause.textContent = fStatus === 'RUNNING' ? 'Pause Factory' : 'Resume Factory';
+      if (btnMode) btnMode.textContent = 'Mode: ' + bMode;
+
+      renderActivityRings(g);
+      const specs = buildSceneSpecs(g);
+      renderWiresOnly(specs);
+
+      const nodesG = document.getElementById('nodes-g');
+      nodesG.innerHTML = '';
+
+      specs.nodes.forEach((nd) => {
+        const pos = nodePos[nd.key];
+        const pal = PALETTE[nd.accent] || PALETTE.blue;
+        const isSel = nd.linkIdx === selectedIdx;
+
+        const grp = svgEl('g', {
+          class: 'agent-node',
+          transform: `translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`,
+          filter: 'url(#apple-shadow)'
+        });
+
+        // Card container
+        grp.appendChild(svgEl('rect', {
+          x: 0, y: 0, width: pos.w, height: pos.h, rx: 16,
+          fill: 'var(--background)',
+          stroke: isSel ? pal.hex : 'var(--card-border)',
+          'stroke-width': isSel ? 2.4 : 1.2
+        }));
+
+        // App-Icon Rounded Badge (Apple HIG squircle)
+        grp.appendChild(svgEl('rect', {
+          x: 12, y: 12, width: 30, height: 30, rx: 9,
+          fill: pal.soft
+        }));
+        const iconSvg = svgEl('svg', { x: 18, y: 18, width: 18, height: 18, viewBox: '0 0 24 24' });
+        iconSvg.appendChild(svgEl('path', {
+          d: ICONS[nd.icon] || ICONS.cpu,
+          fill: 'none', stroke: pal.hex, 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'
+        }));
+        grp.appendChild(iconSvg);
+
+        // Status Pill Top-Right
+        const bW = Math.max(46, nd.badge.length * 7.0 + 14);
+        grp.appendChild(svgEl('rect', {
+          x: pos.w - bW - 10, y: 11, width: bW, height: 20, rx: 10,
+          fill: pal.soft
+        }));
+        const bTxt = svgEl('text', {
+          x: pos.w - 10 - bW / 2, y: 25, 'text-anchor': 'middle',
+          fill: pal.hex, 'font-size': '12', 'font-weight': '700'
+        });
+        bTxt.textContent = nd.badge;
+        grp.appendChild(bTxt);
+
+        // Card Title & Transparent Plain-English Mechanism Lines (>=12px per HIG)
+        const tTitle = svgEl('text', { x: 48, y: 27, fill: 'var(--foreground)', 'font-size': '13', 'font-weight': '600' });
+        tTitle.textContent = trunc(nd.title, Math.floor((pos.w - bW - 60) / 6.8));
+        grp.appendChild(tTitle);
+
+        (nd.lines || []).forEach((txtLine, li) => {
+          const isLastStep = li === 3;
+          const tLn = svgEl('text', {
+            x: 14,
+            y: 53 + li * 17,
+            fill: isLastStep ? pal.hex : (li === 0 ? 'var(--foreground)' : 'var(--muted-foreground)'),
+            'font-size': '12',
+            'font-weight': isLastStep ? '600' : '400'
+          });
+          tLn.textContent = txtLine;
+          grp.appendChild(tLn);
+        });
+
+        attachNodeDrag(grp, nd.key, nd.linkIdx, specs);
+        nodesG.appendChild(grp);
+      });
+
+      // Render Apple Segmented Link Pills + Inspector
+      const segs = document.getElementById('wire-segments');
+      segs.innerHTML = '';
+      links.forEach((lk, i) => {
+        const btn = document.createElement('button');
+        const on = i === selectedIdx;
+        btn.className = on
+          ? 'apple-pill px-3 py-1 rounded-full font-medium whitespace-nowrap bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm'
+          : 'apple-pill px-3 py-1 rounded-full whitespace-nowrap bg-[var(--background)] text-[var(--muted-foreground)] border border-[var(--card-border)]';
+        btn.textContent = (i + 1) + '. ' + lk.from.split(' (')[0] + ' -> ' + lk.to.split(' (')[0];
+        btn.addEventListener('click', () => { selectedIdx = i; renderGraph(currentGraph); });
+        segs.appendChild(btn);
+      });
+
+      const sel = links[selectedIdx] || {};
+      const selPal = PALETTE[sel.color] || PALETTE.blue;
+      document.getElementById('insp-dot').style.background = selPal.hex;
+      document.getElementById('insp-from').textContent = sel.from || '';
+      document.getElementById('insp-to').textContent = sel.to || '';
+      document.getElementById('insp-channel').textContent = sel.kind || '';
+      const stEl = document.getElementById('insp-state');
+      stEl.textContent = sel.active ? 'LIVE FLOW' : 'STANDBY';
+      stEl.style.background = sel.active ? 'rgba(52,199,89,0.16)' : 'rgba(142,142,147,0.15)';
+      stEl.style.color = sel.active ? '#34c759' : '#8e8e93';
+      document.getElementById('insp-summary').textContent = sel.summary || '';
+      document.getElementById('insp-payload').textContent = sel.payload || '';
+    }
+
+    // Canvas Background Pan + Trackpad Pinch/Wheel Zoom
+    (function initCanvasPanZoom() {
+      const svg = document.getElementById('swarm-svg');
+      let panning = false, sx = 0, sy = 0, ox = 0, oy = 0;
+      svg.addEventListener('pointerdown', (e) => {
+        if (e.target !== svg) return;
+        panning = true; sx = e.clientX; sy = e.clientY; ox = view.x; oy = view.y;
+        svg.setPointerCapture(e.pointerId);
+      });
+      svg.addEventListener('pointermove', (e) => {
+        if (!panning) return;
+        const scaleSvg = 1120 / Math.max(300, svg.getBoundingClientRect().width);
+        view.x = ox + (e.clientX - sx) * scaleSvg;
+        view.y = oy + (e.clientY - sy) * scaleSvg;
+        applyTransform();
+      });
+      svg.addEventListener('pointerup', (e) => {
+        panning = false;
+        try { svg.releasePointerCapture(e.pointerId); } catch (_) {}
+      });
+      svg.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        zoomStep(e.deltaY < 0 ? 1.07 : 0.93);
+      }, { passive: false });
+    })();
+
+    function sendAction(action) {
+      fetch('/api/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action })
+      })
+      .then(() => fetch('/api/graph', { cache: 'no-store' }))
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if (d && d.links) renderGraph(d); })
+      .catch(() => {});
+    }
+
+    renderGraph(currentGraph);
+
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      setInterval(() => {
+        fetch('/api/graph', { cache: 'no-store' })
+          .then(r => r.ok ? r.json() : null)
+          .then(d => { if (d && d.links) renderGraph(d); })
+          .catch(() => {});
+      }, 2000);
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+def _load_watch_module() -> Any:
+    loader = importlib.machinery.SourceFileLoader("jatin_watch_for_map", str(WATCH_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError(f"Cannot load {WATCH_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def lock_path() -> Path:
+    return RUNS_DIR / ".map.daemon.lock"
+
+
+def read_running_pid() -> int:
+    lf = lock_path()
+    if not lf.is_file():
+        return 0
+    try:
+        pid = int(lf.read_text(encoding="utf-8").strip().splitlines()[0])
+        if pid > 1 and Path(f"/proc/{pid}").is_dir():
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "ignore")
+            if "jatin-map" in cmdline:
+                return pid
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def render_html_with_graph(graph: dict[str, Any], *, include_vendor_scripts: bool = False) -> str:
+    safe_json = json.dumps(graph).replace("</", "<\\/")
+    extra = ""
+    if include_vendor_scripts:
+        extra = (
+            '<script src="/vendor/d3.min.js" defer></script>\n'
+            '  <script src="/vendor/lucide.min.js" defer></script>'
+        )
+    return HTML_TEMPLATE.replace("__EXTRA_SCRIPTS__", extra).replace("__GRAPH_JSON__", safe_json)
+
+
+class _GraphCache:
+    def __init__(self, watch_mod: Any) -> None:
+        self._watch = watch_mod
+        self._lock = threading.Lock()
+        self._ts = 0.0
+        self._graph: dict[str, Any] = {}
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._ts = 0.0
+
+    def get_graph(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            if self._graph and (now - self._ts) < 1.5:
+                return self._graph
+        snap = self._watch.fetch_snapshot()
+        graph = self._watch.build_live_flow_graph(snap)
+        with self._lock:
+            self._graph = graph
+            self._ts = time.time()
+        return graph
+
+
+def _execute_control_action(action: str, current_graph: dict[str, Any]) -> dict[str, Any]:
+    if action == "toggle_pause":
+        st = str(current_graph.get("factory_status") or "PAUSED").upper()
+        if st == "RUNNING":
+            subprocess.run([sys.executable, str(BIN_DIR / "jatin-factory"), "pause", "--reason", "swarm_map_ui"], capture_output=True, timeout=12.0, check=False)
+        else:
+            subprocess.run([sys.executable, str(BIN_DIR / "jatin-factory"), "resume"], capture_output=True, timeout=15.0, check=False)
+        return {"ok": True}
+    if action == "cycle_builder":
+        cur = str(current_graph.get("builder_mode") or "auto").lower()
+        order = ["auto", "claude", "agy"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+        subprocess.run([sys.executable, str(BIN_DIR / "jatin-factory"), "set-builder", nxt], capture_output=True, timeout=8.0, check=False)
+        return {"ok": True, "builder_mode": nxt}
+    return {"ok": False}
+
+
+def run_daemon(port: int = DEFAULT_PORT) -> int:
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    lf = lock_path()
+    fd = os.open(str(lf), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "a+b") as lfh:
+        try:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        lfh.seek(0)
+        lfh.truncate()
+        lfh.write(f"{os.getpid()}\n".encode("utf-8"))
+        lfh.flush()
+
+        watch_mod = _load_watch_module()
+        cache = _GraphCache(watch_mod)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/vendor/"):
+                    fname = self.path.split("/vendor/", 1)[1].split("?", 1)[0]
+                    if fname in ("d3.min.js", "lucide.min.js") and (VENDOR_DIR / fname).is_file():
+                        body = (VENDOR_DIR / fname).read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                        self.send_header("Cache-Control", "public, max-age=3600")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                if self.path.startswith("/api/graph"):
+                    body = json.dumps(cache.get_graph()).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path in ("/", "/index.html"):
+                    html = render_html_with_graph(cache.get_graph(), include_vendor_scripts=True).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if self.path == "/api/action":
+                    length = min(4096, int(self.headers.get("Content-Length") or "0"))
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        payload = json.loads(raw.decode("utf-8", "ignore"))
+                    except ValueError:
+                        payload = {}
+                    res = _execute_control_action(str(payload.get("action") or ""), cache.get_graph())
+                    cache.invalidate()
+                    body = json.dumps(res).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+    return 0
+
+
+def cmd_start(port: int = DEFAULT_PORT) -> int:
+    pid = read_running_pid()
+    if pid:
+        print(json.dumps({"running": True, "pid": pid, "url": f"http://127.0.0.1:{port}"}))
+        return 0
+    subprocess.run(["tmux", "has-session", "-t", "=jatin-fleet"], capture_output=True, check=False)
+    subprocess.run(["tmux", "kill-window", "-t", "=jatin-fleet:map"], capture_output=True, check=False)
+    rc = subprocess.run(
+        ["tmux", "new-window", "-d", "-t", "=jatin-fleet", "-n", "map", f"{sys.executable} {Path(__file__).resolve()} daemon --port {port}"],
+        capture_output=True,
+        check=False,
+    ).returncode
+    if rc != 0:
+        log_f = open(RUNS_DIR / "map-daemon.log", "a", encoding="utf-8")
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "daemon", "--port", str(port)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    for _ in range(20):
+        time.sleep(0.1)
+        pid = read_running_pid()
+        if pid:
+            break
+    print(json.dumps({"running": bool(pid), "pid": pid, "url": f"http://127.0.0.1:{port}"}))
+    return 0 if pid else 1
+
+
+def cmd_stop() -> int:
+    pid = read_running_pid()
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        time.sleep(0.15)
+    subprocess.run(["tmux", "kill-window", "-t", "=jatin-fleet:map"], capture_output=True, check=False)
+    print(json.dumps({"running": False, "stopped_pid": pid}))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin Apple-Grade Visual Swarm Mind-Map Server.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cname in ("start", "ensure", "daemon"):
+        p = sub.add_parser(cname)
+        p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    sub.add_parser("stop")
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--port", type=int, default=DEFAULT_PORT)
+    sub.add_parser("export-html")
+
+    args = ap.parse_args(argv)
+    if args.cmd in ("start", "ensure"):
+        return cmd_start(args.port)
+    if args.cmd == "stop":
+        return cmd_stop()
+    if args.cmd == "status":
+        pid = read_running_pid()
+        print(json.dumps({"running": bool(pid), "pid": pid, "url": f"http://127.0.0.1:{args.port}"}))
+        return 0
+    if args.cmd == "daemon":
+        return run_daemon(args.port)
+    if args.cmd == "export-html":
+        w = _load_watch_module()
+        g = w.build_live_flow_graph(w.fetch_snapshot())
+        sys.stdout.write(render_html_with_graph(g, include_vendor_scripts=False))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

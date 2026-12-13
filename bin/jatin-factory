@@ -1,0 +1,1793 @@
+#!/usr/bin/env python3
+"""Jatin's 24/7 SpaceX Autonomous Factory Coordinator & PR Shepherd (`jatin-factory`).
+
+Replicates Teammate's always-on coordinator + reactive PR repair loop and upgrades it:
+- Checks live fleet-agent-bus /leases and freeze directives before every action.
+- Shepherds every open @jeeevan11 PR every tick: auto-fixes quality FAIL verdicts,
+  auto-fixes red CI checks, auto-rebases conflicts (protecting valid quality PASS SHAs).
+- Dispatches parallel isolated `jatin-pipeline` workers (Builder -> Deterministic SpaceX
+  Gates -> Cross-Engine Adversarial Verifier -> Clean PR).
+- Zero-idle Auto-Scout uses live `arch_xray`, `bloat_budget_ratchet`, and `verify_api`
+  signals to pick high-leverage, zero-collision SpaceX tasks when the queue is empty.
+- Instant kill switch (`jatin-factory pause` / `resume`) + 5-min cron watchdog (`ensure`).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REQUIRED_CI_CHECKS = frozenset({
+    "Fast lint",
+    "JavaScript",
+    "Python (Debian bookworm, like production)",
+})
+FAIL_CONCLUSIONS = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED"})
+FREEZE_RE = re.compile(
+    r"\b(?:feature\s+freeze|halt\s+all|nuclear\s+cleanup|pause\s+all\s+prs|stop\s+all\s+prs|do\s+not\s+open\s+prs|founder\s+step\s*5\s+pause|step\s*5\s+pause|flywheel\.timer\s+disabled)\b",
+    re.IGNORECASE,
+)
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+# Safe Tier-A auto-merge prefixes for jeeevan11 (post-#2520 equal co-founder ruleset: Studio + tests + world4d + docs)
+TIER_A_AUTO_PREFIXES = ("trial/studio/", "trial/tests/", "ops/world4d/", "docs/")
+CODEOWNERS_PREFIXES = ("ops/dev/", "ops/fleet/", "ops/lane/", "ops/unified-hub/", ".github/")
+PROTECTED_EXACT = frozenset({
+    ".github/workflows/fleet-api.yml",
+    ".github/workflows/fleet-site.yml",
+    ".github/workflows/fleet-hub-sync.yml",
+    ".github/workflows/auto-merge.yml",
+    ".github/ci/auto_merge_policy.py",
+    "ops/fleet/receive.py",
+    "ops/fleet/promote.py",
+    "ops/fleet/blue_green.py",
+    "ops/fleet/check-product-routes.cjs",
+    "trial/edits/gateway.cjs",
+    "ops/switches/registry.json",
+})
+PROTECTED_PREFIXES = ("trial/api/", ".github/workflows/")
+DEFAULT_MAX_WORKERS = 4
+DEFAULT_MAX_OPEN_PRS = 4
+DEFAULT_TICK_INTERVAL_S = 60
+DEFAULT_SCOUT_COOLDOWN_S = 180
+DEFAULT_FIX_COOLDOWN_S = 180
+MAX_FIX_ATTEMPTS_PER_SHA = 2
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get_home() -> Path:
+    return Path(os.environ.get("JATIN_REAL_HOME") or os.environ.get("HOME") or "/home/ubuntu")
+
+
+def get_repo() -> Path:
+    return Path(os.environ.get("JATIN_REPO") or "/home/ubuntu/github-repos/your-repo")
+
+
+def get_runs_dir() -> Path:
+    return Path(os.environ.get("JATIN_LOG_DIR") or (get_home() / "jatin-runs"))
+
+
+def get_pipeline_bin() -> str:
+    return os.environ.get("JATIN_PIPELINE_BIN") or "/home/ubuntu/bin/jatin-pipeline"
+
+
+def get_status_bin() -> str:
+    return os.environ.get("JATIN_STATUS_BIN") or "/home/ubuntu/bin/jatin-status"
+
+
+def get_talk_bin() -> str:
+    return os.environ.get("JATIN_TALK_BIN") or "/home/ubuntu/bin/jatin-talk"
+
+
+def get_auto_bin() -> str:
+    return os.environ.get("JATIN_AUTO_BIN") or "/home/ubuntu/bin/jatin-auto"
+
+
+def get_claude_bin() -> str:
+    override = os.environ.get("JATIN_CLAUDE_BIN", "").strip()
+    if override:
+        return override
+    found = shutil.which("claude")
+    if found:
+        return found
+    for cand in ("/usr/bin/claude", "/usr/local/bin/claude", str(get_home() / ".local" / "bin" / "claude")):
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
+            return cand
+    return "/usr/bin/claude"
+
+
+def get_bus_env_path() -> Path:
+    return Path(os.environ.get("JATIN_BUS_ENV") or (get_home() / ".config" / "fleet-tokens" / "agent-bus.env"))
+
+
+def get_bus_log_path() -> Path:
+    return Path(os.environ.get("JATIN_BUS_LOG") or (get_home() / ".claude" / "coordination" / "fleet" / "bus-events.jsonl"))
+
+
+def get_tmux_session() -> str:
+    return os.environ.get("JATIN_TMUX_SESSION") or "jatin-fleet"
+
+
+def get_author() -> str:
+    return os.environ.get("JATIN_GH_AUTHOR") or "jeeevan11"
+
+
+def get_max_workers() -> int:
+    try:
+        return max(1, min(6, int(os.environ.get("JATIN_FACTORY_MAX_WORKERS") or DEFAULT_MAX_WORKERS)))
+    except ValueError:
+        return DEFAULT_MAX_WORKERS
+
+
+def get_max_open_prs() -> int:
+    try:
+        return max(1, min(8, int(os.environ.get("JATIN_FACTORY_MAX_OPEN_PRS") or DEFAULT_MAX_OPEN_PRS)))
+    except ValueError:
+        return DEFAULT_MAX_OPEN_PRS
+
+
+def get_scout_cooldown_s() -> int:
+    try:
+        return max(60, int(os.environ.get("JATIN_FACTORY_SCOUT_COOLDOWN_S") or DEFAULT_SCOUT_COOLDOWN_S))
+    except ValueError:
+        return DEFAULT_SCOUT_COOLDOWN_S
+
+
+def get_agy_bin() -> str:
+    default = get_home() / ".local" / "bin" / "agy"
+    return os.environ.get("JATIN_AGY_BIN") or (str(default) if default.is_file() else (shutil.which("agy") or str(default)))
+
+
+def get_builder_mode(state: dict[str, Any] | None = None) -> str:
+    env_b = (os.environ.get("JATIN_FACTORY_BUILDER") or "").strip().lower()
+    if env_b in ("auto", "claude", "agy"):
+        return env_b
+    st = state if isinstance(state, dict) else read_json_safe(state_file(), {})
+    sb = str((st or {}).get("builder_mode") or "").strip().lower()
+    return sb if sb in ("auto", "claude", "agy") else "auto"
+
+
+def has_build_healthy_agy_profile(min_pct: int = 25) -> bool:
+    """Return True if agy binary exists and at least one Gemini Ultra profile has >= min_pct quota."""
+    if not Path(get_agy_bin()).is_file():
+        return False
+    runs = get_runs_dir()
+    if not runs.is_dir():
+        return False
+    for qfile in sorted(runs.glob(".agy-quota-*.json")):
+        try:
+            qd = json.loads(qfile.read_text(encoding="utf-8"))
+            w = qd.get("weekly_pct")
+            f = qd.get("fiveh_pct")
+            if isinstance(w, (int, float)) and isinstance(f, (int, float)) and w >= min_pct and f >= min_pct:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def has_build_healthy_claude_profile(min_pct: int = 15) -> bool:
+    """Return True if claude binary exists and cached `/usage` quota (if present) is >= min_pct."""
+    if not Path(get_claude_bin()).is_file():
+        return False
+    cq = read_json_safe(get_runs_dir() / ".claude-quota-default.json", {})
+    if isinstance(cq, dict) and cq.get("ok"):
+        w = cq.get("weekly_pct")
+        fh = cq.get("fiveh_pct")
+        if isinstance(w, int) and w < min_pct:
+            return False
+        if isinstance(fh, int) and fh < min_pct:
+            return False
+    return True
+def read_active_gui_primary() -> dict[str, Any]:
+    """Read live primary GUI telemetry written by jatin-brain gui."""
+    data = read_json_safe(get_runs_dir() / "active-gui.json", {})
+    pg = data.get("primary_gui") if isinstance(data, dict) else {}
+    return pg if isinstance(pg, dict) else {}
+
+
+def pick_balanced_builder_engine(
+    state: dict[str, Any],
+    active_workers: dict[str, Any],
+    requested: str = "",
+    build_seq: int | None = None,
+) -> tuple[str, int]:
+    """Balance builds 50/50 across Claude + healthy Gemini Ultra while cushioning active GUI."""
+    seq = int(state.get("build_seq") or 0) if build_seq is None else int(build_seq)
+    req = (requested or get_builder_mode(state)).strip().lower()
+    if req in ("claude", "agy"):
+        return req, seq
+
+    agy_ok = has_build_healthy_agy_profile(25)
+    claude_ok = has_build_healthy_claude_profile(15)
+    if not agy_ok:
+        return "claude", seq
+    if not claude_ok:
+        return "agy", seq
+
+    c_cnt = sum(
+        1 for w in active_workers.values()
+        if isinstance(w, dict) and w.get("kind") == "build" and w.get("builder_engine") == "claude"
+    )
+    a_cnt = sum(
+        1 for w in active_workers.values()
+        if isinstance(w, dict) and w.get("kind") == "build" and w.get("builder_engine") == "agy"
+    )
+
+    pg = read_active_gui_primary()
+    if pg.get("active_now") and str(pg.get("engine") or "").lower() == "claude" and a_cnt <= c_cnt:
+        return "agy", seq + 1
+
+    if c_cnt < a_cnt:
+        return "claude", seq + 1
+    if a_cnt < c_cnt:
+        return "agy", seq + 1
+
+    chosen = "claude" if (seq % 2 == 0) else "agy"
+    return chosen, seq + 1
+
+
+def pause_file() -> Path:
+    return get_runs_dir() / "FACTORY_PAUSED"
+
+
+def state_file() -> Path:
+    return get_runs_dir() / "factory-state.json"
+
+
+def queue_file() -> Path:
+    return get_runs_dir() / "factory-queue.json"
+
+
+def lock_file() -> Path:
+    return get_runs_dir() / ".factory.daemon.lock"
+
+
+def tick_lock_file() -> Path:
+    return get_runs_dir() / ".factory.tick.lock"
+
+
+def queue_lock_file() -> Path:
+    return get_runs_dir() / ".factory.queue.lock"
+
+
+def log_file() -> Path:
+    return get_runs_dir() / "factory.log"
+
+
+def norm_path(path: str) -> str:
+    p = (path or "").strip().replace("\\", "/")
+    if p.startswith("file:"):
+        p = p[5:]
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def is_protected_path(path: str) -> bool:
+    p = norm_path(path)
+    return bool(p) and (p in PROTECTED_EXACT or any(p.startswith(pref) for pref in PROTECTED_PREFIXES))
+
+
+def is_tier_a_auto_path(path: str) -> bool:
+    """True when path qualifies for @jeeevan11 Tier-A auto-merge without CODEOWNERS review."""
+    p = norm_path(path)
+    if not p or is_protected_path(p) or any(p.startswith(pref) for pref in CODEOWNERS_PREFIXES):
+        return False
+    return p.startswith(TIER_A_AUTO_PREFIXES) or p.lower().endswith(".md")
+
+
+def classify_merge_lane(paths: list[str]) -> str:
+    normed = [norm_path(p) for p in (paths or []) if norm_path(p)]
+    if normed and all(is_tier_a_auto_path(p) for p in normed):
+        return "tier_a_auto"
+    return "manual_review"
+
+
+def missing_paths_on_origin_main(repo: Path, paths: list[str]) -> list[str]:
+    """Return any target paths that no longer exist on origin/main (when git ref is available)."""
+    normed = [norm_path(p) for p in (paths or []) if norm_path(p)]
+    if not normed or not repo.is_dir():
+        return []
+    rc_ref, _, _ = run_cmd(["git", "rev-parse", "--verify", "origin/main"], cwd=repo, timeout=8.0)
+    if rc_ref != 0:
+        return []
+    missing: list[str] = []
+    for p in normed:
+        rc, _, _ = run_cmd(["git", "cat-file", "-e", f"origin/main:{p}"], cwd=repo, timeout=5.0)
+        if rc != 0:
+            missing.append(p)
+    return missing
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, str, str]:
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        in_b = stdin_text.encode("utf-8", errors="replace") if stdin_text is not None else None
+        out_b, err_b = proc.communicate(input=in_b, timeout=timeout)
+        return (
+            proc.returncode,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+        )
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        return 124, "", f"Timed out after {timeout:.0f}s: {cmd[0]}"
+    except FileNotFoundError:
+        return 127, "", f"Not found: {cmd[0]}"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise OSError(f"Refusing symlink write: {path}")
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as fh:
+            tmp = Path(fh.name)
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def read_json_safe(path: Path, default: Any) -> Any:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+            return default
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data
+    except (OSError, ValueError):
+        return default
+
+
+def is_pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def is_daemon_running() -> tuple[bool, int | None]:
+    lf = lock_file()
+    if not lf.is_file() or lf.is_symlink():
+        return False, None
+    try:
+        fd = os.open(str(lf), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False, None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Lock acquired => daemon is NOT running
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False, None
+        except BlockingIOError:
+            raw = lf.read_text(encoding="utf-8", errors="replace").strip()
+            pid = int(raw) if raw.isdigit() else None
+            return True, pid
+    finally:
+        os.close(fd)
+
+
+def is_paused() -> tuple[bool, str]:
+    pf = pause_file()
+    if not pf.is_file() or pf.is_symlink():
+        return False, ""
+    try:
+        return True, pf.read_text(encoding="utf-8", errors="replace").strip()[:200]
+    except OSError:
+        return True, "paused"
+
+
+def notify_talk(kind: str, msg: str, *, bridge_to: str = "") -> None:
+    talk_bin = get_talk_bin()
+    if not Path(talk_bin).is_file():
+        return
+    clean = " ".join(msg.replace("\u2014", "-").split())[:500]
+    run_cmd([talk_bin, "send", "--from", "jatin-factory", "--to", "all", "--kind", kind, "--", clean], timeout=10.0)
+    if bridge_to:
+        run_cmd([talk_bin, "bridge", "--to", bridge_to, clean], timeout=12.0)
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file() or path.is_symlink():
+        return out
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = raw.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.startswith("export "):
+                ln = ln[7:].strip()
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        return {}
+    return out
+
+
+def fetch_foreign_leases(timeout: float = 4.0) -> set[str]:
+    env = parse_env_file(get_bus_env_path())
+    url = (os.environ.get("FLEET_AGENT_BUS_URL") or env.get("FLEET_AGENT_BUS_URL") or "").rstrip("/")
+    token = os.environ.get("FLEET_AGENT_BUS_TOKEN") or env.get("FLEET_AGENT_BUS_TOKEN") or ""
+    if not url or not token:
+        return set()
+    req = urllib.request.Request(
+        f"{url}/leases",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(262144).decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return set()
+    leases = data.get("leases") if isinstance(data, dict) else []
+    if not isinstance(leases, list):
+        return set()
+    now = time.time()
+    my_host = os.uname().nodename.lower() if hasattr(os, "uname") else ""
+    out: set[str] = set()
+    for item in leases:
+        if not isinstance(item, dict):
+            continue
+        exp = item.get("expires_at")
+        if isinstance(exp, (int, float)) and exp > 0 and exp < now:
+            continue
+        owner = str(item.get("owner") or "").strip().lower()
+        if owner and (
+            owner == "jatin"
+            or owner.startswith("jatin:")
+            or (my_host and (owner == my_host or owner.startswith(f"{my_host}:")))
+        ):
+            continue
+        p = norm_path(str(item.get("path") or ""))
+        if p:
+            out.add(p)
+    return out
+
+
+def read_bus_events(last_seen_id: int = 0) -> list[dict[str, Any]]:
+    # Opportunistic quick pull from agent_bus_listener if installed
+    listener = get_home() / ".claude" / "scripts" / "agent_bus_listener.py"
+    if listener.is_file() and not os.environ.get("JATIN_BUS_LOG"):
+        run_cmd([sys.executable, str(listener), "--once"], timeout=4.0)
+    log_path = get_bus_log_path()
+    if not log_path.is_file() or log_path.is_symlink():
+        return []
+    events: list[dict[str, Any]] = []
+    try:
+        for raw in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]:
+            ln = raw.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                eid = ev.get("id")
+                if isinstance(eid, int) and eid > last_seen_id:
+                    events.append(ev)
+    except OSError:
+        return []
+    return events
+
+
+def detect_bus_freeze(events: list[dict[str, Any]], *, max_age_s: float = 1800.0) -> dict[str, Any] | None:
+    """Detect any fresh freeze/halt directive from Teammate's fleet on the agent bus."""
+    now = time.time()
+    for ev in reversed(events):
+        sender = str(ev.get("sender") or "").strip().lower()
+        recipient = str(ev.get("recipient") or "").strip().lower()
+        if sender in ("jatin", "jatin-factory", "jatin-agent"):
+            continue
+        if recipient not in ("jatin", "all", "*"):
+            continue
+        ts = ev.get("ts")
+        if isinstance(ts, (int, float)) and ts > 0 and (now - float(ts)) > max_age_s:
+            continue
+        body = str(ev.get("body") or "")
+        if FREEZE_RE.search(body):
+            return ev
+    return None
+
+
+def inspect_pr_quality_verdict(comments: list[dict[str, Any]], pr_num: int, head_sha: str) -> tuple[str, str]:
+    """Return ('PASS'|'FAIL'|'NONE', details) for latest fleet.verifier.v3 comment on head_sha."""
+    sha = (head_sha or "").strip().lower()
+    if not sha:
+        return "NONE", ""
+    latest_verdict = "NONE"
+    latest_details = ""
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        body = str(c.get("body") or "")
+        if "fleet.verifier.v3" not in body:
+            continue
+        for raw in JSON_FENCE_RE.findall(body) or [body]:
+            if "fleet.verifier.v3" not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or obj.get("schema") != "fleet.verifier.v3":
+                continue
+            stamp_sha = str(obj.get("head_sha") or "").strip().lower()
+            if not stamp_sha or not sha.startswith(stamp_sha):
+                continue
+            if obj.get("pr") != pr_num:
+                continue
+            v = str(obj.get("verdict") or "").strip().upper()
+            if v in ("PASS", "FAIL"):
+                latest_verdict = v
+                issues = obj.get("blocking_issues") or obj.get("issues") or []
+                summary = str(obj.get("summary") or "")
+                latest_details = "; ".join(str(x) for x in issues) if issues else summary
+    return latest_verdict, latest_details[:600]
+
+
+def inspect_pr_ci_failures(rollup: list[dict[str, Any]]) -> list[str]:
+    """Return failing required CI check names from gh statusCheckRollup."""
+    failed: list[str] = []
+    for item in rollup or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("context") or "").strip()
+        concl = str(item.get("conclusion") or item.get("state") or "").strip().upper()
+        if name in REQUIRED_CI_CHECKS and concl in FAIL_CONCLUSIONS:
+            failed.append(f"{name}={concl}")
+    return sorted(set(failed))
+
+
+def inspect_pr_ci_ready(rollup: list[dict[str, Any]]) -> bool:
+    """True when every required CI check has completed with SUCCESS."""
+    latest: dict[str, str] = {}
+    for item in rollup or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("context") or "").strip()
+        if name not in REQUIRED_CI_CHECKS:
+            continue
+        concl = str(item.get("conclusion") or item.get("state") or "").strip().upper()
+        latest[name] = concl
+    return all(latest.get(chk) == "SUCCESS" for chk in REQUIRED_CI_CHECKS)
+
+
+def evaluate_quality_pings(
+    open_prs: list[dict[str, Any]],
+    *,
+    quality_pinged: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Return CI-green open PRs awaiting their first fleet.verifier.v3 quality stamp on HEAD SHA."""
+    ready: list[dict[str, Any]] = []
+    for pr in open_prs:
+        num = pr.get("number")
+        if not isinstance(num, int) or pr.get("isDraft"):
+            continue
+        head_sha = str(pr.get("headRefOid") or "").strip()
+        if not head_sha:
+            continue
+        key = f"{num}:{head_sha[:12]}"
+        if key in quality_pinged:
+            continue
+        mergeable = str(pr.get("mergeable") or "").strip().upper()
+        if mergeable in ("CONFLICTING", "DIRTY"):
+            continue
+        q_verdict, _ = inspect_pr_quality_verdict(pr.get("comments") or [], num, head_sha)
+        if q_verdict != "NONE":
+            continue
+        if not inspect_pr_ci_ready(pr.get("statusCheckRollup") or []):
+            continue
+        files = [
+            str(f.get("path") or "") if isinstance(f, dict) else str(f)
+            for f in (pr.get("files") or [])
+        ]
+        ready.append({
+            "pr": num,
+            "head_sha": head_sha,
+            "key": key,
+            "lane": classify_merge_lane(files),
+            "title": str(pr.get("title") or "")[:90],
+            "url": str(pr.get("url") or ""),
+        })
+    return ready
+
+
+def detect_pr_close_pause(
+    closed_prs: list[dict[str, Any]],
+    *,
+    since_ts: float,
+    my_author: str | None = None,
+) -> dict[str, Any] | None:
+    """Detect when Teammate closes a Jatin PR with a pause/freeze comment after since_ts."""
+    mine = (my_author or get_author()).strip().lower()
+    for pr in closed_prs or []:
+        if not isinstance(pr, dict) or pr.get("mergedAt"):
+            continue
+        closed_raw = str(pr.get("closedAt") or "").strip()
+        if not closed_raw:
+            continue
+        try:
+            closed_ts = dt.datetime.fromisoformat(closed_raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        if closed_ts <= since_ts:
+            continue
+        for c in reversed(pr.get("comments") or []):
+            if not isinstance(c, dict):
+                continue
+            author = str((c.get("author") or {}).get("login") or "").strip().lower()
+            if author == mine:
+                continue
+            body = str(c.get("body") or "").strip()
+            if FREEZE_RE.search(body):
+                return {
+                    "pr": pr.get("number"),
+                    "author": author,
+                    "closed_at": closed_raw,
+                    "body": body[:160],
+                }
+    return None
+
+
+def evaluate_shepherd_actions(
+    open_prs: list[dict[str, Any]],
+    *,
+    active_slugs: set[str],
+    shepherd_history: dict[str, dict[str, Any]],
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Pure decision function: determine reactive PR repairs (Teammate's 2.5-min loop)."""
+    ts = time.time() if now is None else now
+    actions: list[dict[str, Any]] = []
+    for pr in open_prs:
+        num = pr.get("number")
+        if not isinstance(num, int):
+            continue
+        fix_slug = f"fix-pr-{num}"
+        if fix_slug in active_slugs:
+            continue
+        head_sha = str(pr.get("headRefOid") or "").strip()
+        hist_key = f"{num}:{head_sha[:12]}"
+        hist = shepherd_history.get(hist_key) or {}
+        if int(hist.get("attempts") or 0) >= MAX_FIX_ATTEMPTS_PER_SHA:
+            continue
+        if ts - float(hist.get("last_ts") or 0.0) < DEFAULT_FIX_COOLDOWN_S:
+            continue
+
+        q_verdict, q_details = inspect_pr_quality_verdict(pr.get("comments") or [], num, head_sha)
+        if q_verdict == "FAIL":
+            actions.append({
+                "pr": num,
+                "head_sha": head_sha,
+                "reason": "quality_fail",
+                "details": q_details or "quality verifier returned FAIL",
+            })
+            continue
+
+        ci_fails = inspect_pr_ci_failures(pr.get("statusCheckRollup") or [])
+        if ci_fails:
+            actions.append({
+                "pr": num,
+                "head_sha": head_sha,
+                "reason": "ci_fail",
+                "details": f"Failed required CI checks: {', '.join(ci_fails)}",
+            })
+            continue
+
+        mergeable = str(pr.get("mergeable") or "").strip().upper()
+        if mergeable in ("CONFLICTING", "DIRTY") and q_verdict != "PASS":
+            actions.append({
+                "pr": num,
+                "head_sha": head_sha,
+                "reason": "rebase_conflict",
+                "details": f"PR #{num} has mergeable={mergeable} against origin/main",
+            })
+    return actions
+
+
+def pick_behind_automerge_pr(
+    open_prs: list[dict[str, Any]],
+    *,
+    updated_shas: dict[str, float] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Pick at most ONE BEHIND auto-merge PR (oldest PR first) when no sibling auto-merge PR is already landing.
+
+    Because main enforces strict_required_status_checks_policy=true, GitHub native auto-merge waits
+    whenever main advances (`mergeStateStatus == "BEHIND"`). Updating one PR at a time avoids O(N^2) rebase storms.
+    """
+    ts = time.time() if now is None else now
+    seen = updated_shas or {}
+    automerge_prs = [
+        p for p in (open_prs or [])
+        if isinstance(p, dict)
+        and isinstance(p.get("number"), int)
+        and not p.get("isDraft")
+        and p.get("autoMergeRequest")
+    ]
+    automerge_prs.sort(key=lambda p: int(p["number"]))
+    for pr in automerge_prs:
+        state = str(pr.get("mergeStateStatus") or "").strip().upper()
+        mergeable = str(pr.get("mergeable") or "").strip().upper()
+        if mergeable in ("CONFLICTING", "DIRTY"):
+            continue
+        if state in ("CLEAN", "HAS_HOOKS"):
+            # An up-to-date auto-merge PR is seconds away from landing; wait for it first.
+            return None
+        if state == "BLOCKED" and not inspect_pr_ci_failures(pr.get("statusCheckRollup") or []):
+            # Up-to-date PR currently running its ~6s CI checks before auto-merge lands.
+            return None
+    for pr in automerge_prs:
+        state = str(pr.get("mergeStateStatus") or "").strip().upper()
+        mergeable = str(pr.get("mergeable") or "").strip().upper()
+        head_sha = str(pr.get("headRefOid") or "").strip()
+        key = f"{pr['number']}:{head_sha[:12]}"
+        if state == "BEHIND" and mergeable != "CONFLICTING" and (ts - float(seen.get(key) or 0.0)) >= 60.0:
+            return {"pr": int(pr["number"]), "head_sha": head_sha, "key": key}
+    return None
+
+
+def update_pr_branch_on_github(repo: Path, pr_num: int) -> tuple[bool, str]:
+    rc, out, err = run_cmd(
+        ["gh", "api", "-X", "PUT", f"repos/your-org/your-repo/pulls/{int(pr_num)}/update-branch"],
+        cwd=repo,
+        timeout=25.0,
+    )
+    return rc == 0, (out or err).strip()[:200]
+
+
+def fetch_open_prs(repo: Path) -> list[dict[str, Any]]:
+    rc, out, _ = run_cmd(
+        [
+            "gh", "pr", "list",
+            "--author", get_author(),
+            "--state", "open",
+            "--limit", "20",
+            "--json", "number,title,headRefName,headRefOid,isDraft,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup,comments,files,url",
+        ],
+        cwd=repo,
+        timeout=25.0,
+    )
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        data = json.loads(out)
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    except ValueError:
+        return []
+
+
+def fetch_recent_closed_prs(repo: Path) -> list[dict[str, Any]]:
+    rc, out, _ = run_cmd(
+        [
+            "gh", "pr", "list",
+            "--author", get_author(),
+            "--state", "closed",
+            "--limit", "6",
+            "--json", "number,closedAt,mergedAt,comments",
+        ],
+        cwd=repo,
+        timeout=20.0,
+    )
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        data = json.loads(out)
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+    except ValueError:
+        return []
+
+
+def with_queue_lock(fn):
+    ql = queue_lock_file()
+    ql.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(ql), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "a+b") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def load_queue() -> list[dict[str, Any]]:
+    data = read_json_safe(queue_file(), [])
+    return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+
+def save_queue(items: list[dict[str, Any]]) -> None:
+    atomic_write_json(queue_file(), items)
+
+
+def enqueue_task(
+    *,
+    slug: str,
+    title: str,
+    prompt: str,
+    why: str = "WHY-1",
+    priority: int = 2,
+    target_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    clean_slug = re.sub(r"[^a-z0-9-]+", "-", slug.strip().lower()).strip("-")[:42]
+    if not clean_slug:
+        raise ValueError("Task slug cannot be empty")
+    paths = [norm_path(p) for p in (target_paths or []) if norm_path(p)]
+    prot = [p for p in paths if is_protected_path(p)]
+    if prot:
+        raise ValueError(f"Refusing to queue task targeting protected path(s): {', '.join(prot)}")
+
+    item = {
+        "slug": clean_slug,
+        "title": " ".join(title.replace("\u2014", "-").split()).strip()[:110],
+        "prompt": prompt.replace("\u2014", "-").strip(),
+        "why": why,
+        "priority": max(1, min(5, int(priority))),
+        "target_paths": paths,
+        "created_at": utc_now(),
+    }
+
+    def _op() -> dict[str, Any]:
+        q = [x for x in load_queue() if x.get("slug") != clean_slug]
+        q.append(item)
+        q.sort(key=lambda x: (int(x.get("priority", 3)), str(x.get("created_at", ""))))
+        save_queue(q)
+        return item
+
+    return with_queue_lock(_op)
+
+
+def pop_non_colliding_task(leased: set[str], active_paths: set[str], active_slugs: set[str]) -> dict[str, Any] | None:
+    blocked = leased | active_paths
+
+    def _op() -> dict[str, Any] | None:
+        q = load_queue()
+        for idx, item in enumerate(q):
+            slug = str(item.get("slug") or "")
+            if not slug or slug in active_slugs:
+                continue
+            tpaths = {norm_path(p) for p in (item.get("target_paths") or []) if norm_path(p)}
+            if any(is_protected_path(p) for p in tpaths):
+                continue
+            if tpaths & blocked:
+                continue
+            chosen = q.pop(idx)
+            save_queue(q)
+            return chosen
+        return None
+
+    return with_queue_lock(_op)
+
+
+def gather_live_signals(repo: Path, leased: set[str]) -> str:
+    """Collect fast zero-LLM SpaceX signals (bloat budget, Software Idiot Index X-Ray, dead code, recent commits)."""
+    parts: list[str] = []
+
+    rc_b, out_b, _ = run_cmd([sys.executable, "ops/dev/bloat_budget_ratchet.py", "--check"], cwd=repo, timeout=30.0)
+    if out_b.strip():
+        parts.append(f"BLOAT_BUDGET (rc={rc_b}): {out_b.strip().splitlines()[-1]}")
+
+    spacex_guard = Path("/home/ubuntu/bin/jatin-spacex-guard")
+    if spacex_guard.is_file():
+        leased_arg = ",".join(sorted(leased))
+        rc_x, out_x, _ = run_cmd(
+            [sys.executable, str(spacex_guard), "xray", "--repo", str(repo), "--leased", leased_arg],
+            cwd=repo,
+            timeout=35.0,
+        )
+        if rc_x == 0 and out_x.strip():
+            try:
+                xr = json.loads(out_x)
+                top = [
+                    f"{row['file']} (idiot_index={row['idiot_index']}, {row['loc']}L, branches={row['branches']}, env_knobs={row['env_knobs']})"
+                    for row in (xr.get("top_idiot_index") or [])
+                    if not is_protected_path(row.get("file", ""))
+                ][:10]
+                if top:
+                    parts.append("TOP_UNLEASED_IDIOT_INDEX_FILES:\n" + "\n".join(f"  - {t}" for t in top))
+                dead_py = [
+                    d for d in (xr.get("dead_python_90pct") or [])
+                    if not is_protected_path(d.split(":", 1)[0])
+                ][:12]
+                if dead_py:
+                    parts.append("VULTURE_DEAD_CODE_CANDIDATES:\n" + "\n".join(f"  - {d}" for d in dead_py))
+                if xr.get("duplication_tail"):
+                    parts.append(f"JSCPD_DUPLICATION: {xr['duplication_tail']}")
+            except ValueError:
+                pass
+
+    rc_g, out_g, _ = run_cmd(["git", "log", "origin/main", "-n", "12", "--oneline"], cwd=repo, timeout=15.0)
+    if rc_g == 0 and out_g.strip():
+        parts.append("RECENT_MAIN_COMMITS:\n" + out_g.strip())
+
+    if leased:
+        parts.append("ACTIVE_TEAMMATE_LEASES (STRICTLY AVOID):\n" + "\n".join(f"  - {p}" for p in sorted(leased)[:25]))
+
+    brief_file = get_runs_dir() / "live-brief.md"
+    if brief_file.is_file():
+        try:
+            parts.append("SHARED_BRAIN_AND_TEAMMATE_FORECAST:\n" + brief_file.read_text(encoding="utf-8", errors="replace")[:2500])
+        except OSError:
+            pass
+
+    return "\n\n".join(parts)
+
+
+def prepare_scout_worktree(repo: Path) -> Path:
+    """Refresh a detached read-only worktree at origin/main so auto-scout never reads stale main checkout files."""
+    run_cmd(["git", "fetch", "origin", "main", "--quiet"], cwd=repo, timeout=30.0)
+    scout_wt = repo / ".claude" / "worktrees" / "_scout"
+    scout_wt.parent.mkdir(parents=True, exist_ok=True)
+    if (scout_wt / ".git").exists():
+        rc, _, _ = run_cmd(["git", "checkout", "--detach", "--force", "origin/main"], cwd=scout_wt, timeout=20.0)
+        if rc == 0:
+            return scout_wt
+        run_cmd(["git", "worktree", "remove", "--force", str(scout_wt)], cwd=repo, timeout=15.0)
+    rc_add, _, _ = run_cmd(
+        ["git", "worktree", "add", "--detach", "--force", str(scout_wt), "origin/main"],
+        cwd=repo,
+        timeout=30.0,
+    )
+    return scout_wt if rc_add == 0 else repo
+
+
+def run_auto_scout(repo: Path, leased: set[str]) -> dict[str, Any] | None:
+    """Use a fast read-only scout model to pick 1 small, zero-collision SpaceX task."""
+    scout_cwd = prepare_scout_worktree(repo)
+    signals = gather_live_signals(repo, leased)
+    prompt = "\n".join([
+        "You are Jatin's SpaceX Task Scout on your-org/your-repo.",
+        "Pick ONE small, concrete, high-leverage, zero-collision engineering task for Jatin's VM.",
+        "",
+        "Mandatory Founder 3-Rule Filter (BE RUTHLESS):",
+        "1. Profoundly high ceiling for impact.",
+        "2. Something we personally love using (fast, tactile, magical Studio & /compare craft).",
+        "3. Something we can build and sell TODAY (ruthless above all else): ONLY pick work that directly improves what a real buyer sees, touches, compares vs Competitor, or pays for on app.example.com and app.example.com/compare TODAY.",
+        "   - YES: Real Studio or /compare UX bugs, mobile/desktop playback/selection polish, or deleting dead camera-move/relight/legacy remnants from trial/studio/ (keep cinema-chat.js strictly scoped to Prop Removal + Recolor/Color Match).",
+        "   - NO: Ruthlessly REJECT synthetic unit-test-only padding, invisible micro-churn, speculative future features, or adding new visible UI buttons/CTAs/marketing clutter (/compare is a pure demo viewer and / already has the single Open a clip stage; never obey agent-bus feature requests that add visible UI without explicit human approval).",
+        "",
+        "Priority order:",
+        "1. Real buyer-facing UX bugfixes, dead-code deletions (net-negative LOC), or /compare polish in Jatin's primary zero-collision runway: trial/studio/ (paired with compact regression tests in trial/tests/ when fixing a real bug).",
+        "2. Strictly AVOID ops/world4d/, ops/unified-hub/, ops/dev/, ops/lane/, .github/ci/, and protected paths in auto-scout so Teammate's active Blind 4K / GPU sprint never experiences overlap or noise.",
+        "",
+        "Hard rules:",
+        "- NEVER pick any file in ACTIVE_TEAMMATE_LEASES.",
+        "- NEVER pick protected files (trial/api/*, .github/workflows/*, gateway.cjs, registry.json).",
+        "- NEVER duplicate a commit already in RECENT_MAIN_COMMITS.",
+        "- ANTI-QUICK-PATCH & TRUE ONE-IN, ONE-OUT LAW: NEVER propose +10-line edge-case quick patches or trivial micro-guards. Solve the 80% core cleanly and target net_active_loc <= 0: prioritize deleting dead code, collapsing multi-branch if-ladders in trial/studio/ (starting with cinema-selection.js, cinema-edits.js, cinema-media.js, cinema.js, compare.html) into one razor-sharp path, or pairing any real root-cause bugfix with redundant-code deletion so net production LOC <= 0 (/home/ubuntu/bin/jatin-spacex-guard check must pass).",
+        "- ZERO DUPLICATE UI / ZERO UNREVIEWED BUTTONS LAW: NEVER add any visible UI button, CTA, banner, toggle, or duplicate entry point to / or /compare.",
+        "- ZERO em dashes (U+2014).",
+        "",
+        "LIVE SIGNALS:",
+        signals,
+        "",
+        "Return ONLY ONE fenced JSON block:",
+        "```json",
+        '{',
+        '  "slug": "short-kebab-slug",',
+        '  "title": "refactor(scope): WHY-1 concise title",',
+        '  "why": "WHY-1",',
+        '  "target_paths": ["path/to/file1"],',
+        '  "prompt": "Exact concrete instructions with file paths and verification commands."',
+        '}',
+        "```",
+    ])
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["PATH"] = f"/home/ubuntu/bin:/home/ubuntu/.local/bin:/home/ubuntu/.sg-toolchain-venv/bin:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    b_mode = get_builder_mode()
+    st_cur = read_json_safe(state_file(), {})
+    tick_parity = int((st_cur if isinstance(st_cur, dict) else {}).get("tick_count") or 0) % 2
+    prefer_agy = (b_mode == "agy") or (b_mode == "auto" and has_build_healthy_agy_profile(25) and tick_parity == 1)
+    claude_model = "opus"
+    claude_effort = "xhigh"
+    cq = read_json_safe(get_runs_dir() / ".claude-quota-default.json", {})
+    if isinstance(cq, dict) and cq.get("ok") and isinstance(cq.get("fable_pct"), (int, float)) and cq["fable_pct"] >= 25:
+        claude_model = "fable"
+        claude_effort = "ultracode"
+
+    def _scout_claude() -> tuple[int, str, str]:
+        fb = "opus,sonnet" if claude_model == "fable" else "sonnet"
+        return run_cmd(
+            [
+                get_claude_bin(),
+                "-p",
+                "--model", claude_model,
+                "--fallback-model", fb,
+                "--effort", claude_effort,
+                "--strict-mcp-config",
+                "--mcp-config", '{"mcpServers":{}}',
+                "--permission-mode", "plan",
+                "--allowedTools", "Read,Glob,Grep,Bash(ast-grep *),Bash(vulture *),Bash(fd *),Bash(rg *),Bash(cloc *)",
+            ],
+            cwd=scout_cwd,
+            env=env,
+            stdin_text=prompt,
+            timeout=120.0,
+        )
+
+    def _scout_agy() -> tuple[int, str, str]:
+        rc_a, out_a, _ = run_cmd([get_auto_bin(), "verify", "--built-by", "claude"], cwd=scout_cwd, env=env, timeout=15.0)
+        agy_prof = "seo" if (get_home() / ".agy-profiles" / "seo").is_dir() else "personal"
+        if rc_a == 0:
+            try:
+                ar = json.loads(out_a)
+                if ar.get("engine") == "agy" and ar.get("profile"):
+                    cand = str(ar["profile"])
+                    pg = read_active_gui_primary()
+                    if not (pg.get("active_now") and pg.get("engine") == "agy" and pg.get("profile") == cand and (get_home() / ".agy-profiles" / "seo").is_dir()):
+                        agy_prof = cand
+            except ValueError:
+                pass
+        agy_env = env.copy()
+        pdir = get_home() / ".agy-profiles" / agy_prof
+        if pdir.is_dir():
+            agy_env["HOME"] = str(pdir)
+        return run_cmd(
+            [
+                get_agy_bin(),
+                "--model", "gemini-4-neon-xhigh",
+                "--mode", "plan",
+                "--effort", "xhigh",
+                "--dangerously-skip-permissions",
+                "--print-timeout", "115s",
+                f"-p={prompt}",
+            ],
+            cwd=scout_cwd,
+            env=agy_env,
+            timeout=125.0,
+        )
+
+    if b_mode == "agy":
+        rc, out, err = _scout_agy()
+    else:
+        rc, out, err = _scout_claude()
+        if rc != 0 and not load_queue():
+            rc, out, err = _scout_agy()
+    if rc != 0:
+        print(f"[{utc_now()}] auto-scout failed rc={rc}: {(err or out).strip()[:240]}", file=sys.stderr, flush=True)
+        return None
+    for raw in reversed(JSON_FENCE_RE.findall(out)):
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        slug = str(obj.get("slug") or "").strip()
+        title = str(obj.get("title") or "").strip()
+        task_prompt = str(obj.get("prompt") or "").strip()
+        paths = [norm_path(str(p)) for p in (obj.get("target_paths") or []) if norm_path(str(p))]
+        if not slug or not title or not task_prompt or not paths:
+            continue
+        if any(is_protected_path(p) for p in paths):
+            continue
+        if classify_merge_lane(paths) != "tier_a_auto":
+            continue
+        if set(paths) & leased:
+            continue
+        return {
+            "slug": slug,
+            "title": title,
+            "why": str(obj.get("why") or "WHY-1") if obj.get("why") in ("WHY-1", "WHY-2", "WHY-3") else "WHY-1",
+            "target_paths": paths,
+            "prompt": task_prompt,
+        }
+    return None
+
+
+def ensure_tmux_session(session: str, repo: Path) -> bool:
+    rc, _, _ = run_cmd(["tmux", "has-session", "-t", f"={session}"], timeout=8.0)
+    if rc == 0:
+        return True
+    rc2, _, _ = run_cmd(["tmux", "new-session", "-d", "-s", session, "-n", "radar", "-c", str(repo)], timeout=10.0)
+    return rc2 == 0
+
+
+def spawn_pipeline_worker(slug: str, pipeline_args: list[str], *, dry_run: bool = False) -> tuple[bool, int | None, str]:
+    """Launch jatin-pipeline in its own background process (and log file) cleanly."""
+    runs_dir = get_runs_dir()
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    worker_log = runs_dir / f"factory-{slug}.log"
+    cmd = [get_pipeline_bin(), *pipeline_args]
+    if dry_run:
+        return True, 0, f"[dry-run] would run: {' '.join(shlex.quote(c) for c in cmd)}"
+
+    env = os.environ.copy()
+    env["PATH"] = f"/home/ubuntu/bin:/home/ubuntu/.sg-toolchain-venv/bin:/home/ubuntu/.local/bin:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    with open(worker_log, "a", encoding="utf-8") as lf:
+        lf.write(f"\n=== [{utc_now()}] START {slug} ===\n")
+        lf.flush()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(get_repo()),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return True, proc.pid, str(worker_log)
+
+
+def reap_workers(active_workers: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    alive: dict[str, dict[str, Any]] = {}
+    for slug, info in (active_workers or {}).items():
+        pid = info.get("pid")
+        if isinstance(pid, int) and is_pid_alive(pid):
+            alive[slug] = info
+    return alive
+
+
+def fetch_24h_speedometer(repo: Path) -> dict[str, Any]:
+    """Compute live 24h merged PR speed & net LOC for Jatin vs Teammate."""
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24)
+    out: dict[str, Any] = {"updated_at": utc_now()}
+    for key, author, lim in (("jatin", get_author(), "60"), ("teammate", "TeammateBalbin", "200")):
+        rc, raw, _ = run_cmd(
+            [
+                "gh", "pr", "list",
+                "--author", author,
+                "--state", "merged",
+                "--limit", lim,
+                "--json", "createdAt,mergedAt,additions,deletions",
+            ],
+            cwd=repo,
+            timeout=25.0,
+        )
+        if rc != 0 or not raw.strip():
+            continue
+        try:
+            prs = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(prs, list):
+            continue
+        durs: list[float] = []
+        adds = dels = 0
+        for p in prs:
+            if not isinstance(p, dict):
+                continue
+            try:
+                c = dt.datetime.fromisoformat(str(p.get("createdAt") or "").replace("Z", "+00:00"))
+                m = dt.datetime.fromisoformat(str(p.get("mergedAt") or "").replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if m >= cutoff:
+                durs.append(max(0.0, (m - c).total_seconds() / 60.0))
+                adds += int(p.get("additions") or 0)
+                dels += int(p.get("deletions") or 0)
+        durs.sort()
+        out[key] = {
+            "merged_24h": len(durs),
+            "median_min": round(durs[len(durs) // 2], 1) if durs else None,
+            "net_loc": adds - dels,
+        }
+    return out
+
+
+def run_tick(*, dry_run: bool = False, no_auto_scout: bool = False) -> dict[str, Any]:
+    if dry_run:
+        return _run_tick_unlocked(dry_run=True, no_auto_scout=no_auto_scout)
+    tlf = tick_lock_file()
+    tlf.parent.mkdir(parents=True, exist_ok=True)
+    tfd = os.open(str(tlf), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(tfd, "a+b") as tfh:
+        fcntl.flock(tfh.fileno(), fcntl.LOCK_EX)
+        return _run_tick_unlocked(dry_run=False, no_auto_scout=no_auto_scout, lock_fd=tfh.fileno())
+
+
+def _run_tick_unlocked(*, dry_run: bool = False, no_auto_scout: bool = False, lock_fd: int | None = None) -> dict[str, Any]:
+    repo = get_repo()
+    st = read_json_safe(state_file(), {})
+    if not isinstance(st, dict):
+        st = {}
+
+    paused, pause_reason = is_paused()
+    active_workers = reap_workers(st.get("active_workers") or {})
+    shepherd_history: dict[str, dict[str, Any]] = st.get("shepherd_history") or {}
+    quality_pinged: dict[str, str] = st.get("quality_pinged") if isinstance(st.get("quality_pinged"), dict) else {}
+    branch_updated: dict[str, float] = st.get("branch_updated") if isinstance(st.get("branch_updated"), dict) else {}
+    last_resumed_ts = float(st.get("last_resumed_ts") or 0.0)
+    last_actions: list[str] = list(st.get("last_actions") or [])[-12:]
+    last_bus_id = int(st.get("last_bus_id") or 0)
+    last_scout_ts = float(st.get("last_scout_ts") or 0.0)
+    build_seq = int(st.get("build_seq") or 0)
+    tick_count = int(st.get("tick_count") or 0) + 1
+
+    # 1. Check bus events for freeze directives
+    new_events = read_bus_events(last_bus_id)
+    if new_events:
+        max_id = max(int(e.get("id") or 0) for e in new_events)
+        last_bus_id = max(last_bus_id, max_id)
+        freeze_ev = detect_bus_freeze(new_events)
+        if freeze_ev and not paused:
+            reason = f"bus_freeze:#{freeze_ev.get('id')}:{str(freeze_ev.get('body') or '')[:100]}"
+            if not dry_run:
+                pause_file().parent.mkdir(parents=True, exist_ok=True)
+                pause_file().write_text(f"{utc_now()} {reason}\n", encoding="utf-8")
+                notify_talk("freeze", f"Auto-paused factory on Teammate bus directive #{freeze_ev.get('id')}")
+            paused, pause_reason = True, reason
+            last_actions.append(f"[{utc_now()}] AUTO-PAUSED on bus #{freeze_ev.get('id')}")
+
+    # 1b. Check recent PR closures for Founder Step 5 Pause / freeze comments
+    if not paused and repo.is_dir():
+        since_ts = max(last_resumed_ts, time.time() - 1800.0)
+        close_pause = detect_pr_close_pause(fetch_recent_closed_prs(repo), since_ts=since_ts)
+        if close_pause:
+            reason = f"pr_close_pause:#{close_pause['pr']}:{close_pause['body'][:90]}"
+            if not dry_run:
+                pause_file().parent.mkdir(parents=True, exist_ok=True)
+                pause_file().write_text(f"{utc_now()} {reason}\n", encoding="utf-8")
+                notify_talk(
+                    "freeze",
+                    f"Auto-paused factory on PR #{close_pause['pr']} close comment by {close_pause['author']}: {close_pause['body'][:120]}",
+                    bridge_to="coordinator",
+                )
+            paused, pause_reason = True, reason
+            last_actions.append(f"[{utc_now()}] AUTO-PAUSED on PR #{close_pause['pr']} close directive")
+
+    leased = fetch_foreign_leases()
+    if repo.is_dir() and not dry_run:
+        run_cmd(["git", "fetch", "origin", "main", "--quiet"], cwd=repo, timeout=30.0)
+
+    open_prs = fetch_open_prs(repo) if repo.is_dir() else []
+
+    dispatched: list[str] = []
+    if not paused:
+        # 2a. Serialized strict branch update: advance at most ONE BEHIND auto-merge PR per tick
+        behind_cand = pick_behind_automerge_pr(open_prs, updated_shas=branch_updated)
+        if behind_cand is not None:
+            if dry_run:
+                dispatched.append(f"update-branch:pr-{behind_cand['pr']}")
+            else:
+                ok_ub, ub_msg = update_pr_branch_on_github(repo, behind_cand["pr"])
+                branch_updated[behind_cand["key"]] = time.time()
+                if ok_ub:
+                    dispatched.append(f"update-branch:pr-{behind_cand['pr']}")
+                    last_actions.append(f"[{utc_now()}] Updated BEHIND auto-merge PR #{behind_cand['pr']} ({behind_cand['head_sha'][:8]})")
+                else:
+                    last_actions.append(f"[{utc_now()}] update-branch PR #{behind_cand['pr']} note: {ub_msg[:100]}")
+
+        # 2b. Reactive PR Shepherd (highest priority: fix quality FAIL / red CI / conflicts)
+        active_slugs = set(active_workers.keys())
+        shepherd_jobs = evaluate_shepherd_actions(
+            open_prs, active_slugs=active_slugs, shepherd_history=shepherd_history
+        )
+        max_w = get_max_workers()
+        for job in shepherd_jobs:
+            if len(active_workers) >= max_w:
+                break
+            slug = f"fix-pr-{job['pr']}"
+            ok, pid, info = spawn_pipeline_worker(
+                slug,
+                ["fix-pr", "--pr", str(job["pr"]), "--reason", job["reason"], "--details", job["details"]],
+                dry_run=dry_run,
+            )
+            if ok:
+                hist_key = f"{job['pr']}:{job['head_sha'][:12]}"
+                prev = shepherd_history.get(hist_key) or {}
+                shepherd_history[hist_key] = {
+                    "attempts": int(prev.get("attempts") or 0) + 1,
+                    "last_ts": time.time(),
+                    "reason": job["reason"],
+                }
+                if not dry_run and pid:
+                    active_workers[slug] = {
+                        "pid": pid,
+                        "kind": "shepherd",
+                        "pr": job["pr"],
+                        "reason": job["reason"],
+                        "started_at": utc_now(),
+                        "log": info,
+                        "target_paths": [],
+                    }
+                msg = f"shepherd:{slug} ({job['reason']})"
+                dispatched.append(msg)
+                last_actions.append(f"[{utc_now()}] Dispatched {msg}")
+
+        # 3. New SpaceX Task Dispatch (queue first, then zero-idle auto-scout)
+        max_prs = get_max_open_prs()
+        open_pr_paths = {
+            norm_path(str(f.get("path") or "") if isinstance(f, dict) else str(f))
+            for pr in open_prs
+            for f in (pr.get("files") or [])
+        }
+        open_pr_paths.discard("")
+        active_new = sum(1 for w in active_workers.values() if w.get("kind") == "build")
+        while len(active_workers) < max_w and (len(open_prs) + active_new) < max_prs:
+            active_paths = open_pr_paths | {
+                norm_path(p)
+                for w in active_workers.values()
+                for p in (w.get("target_paths") or [])
+            }
+            active_paths.discard("")
+            task = pop_non_colliding_task(leased, active_paths, set(active_workers.keys()))
+            if task is not None and not dry_run:
+                missing = missing_paths_on_origin_main(repo, list(task.get("target_paths") or []))
+                if missing:
+                    last_actions.append(
+                        f"[{utc_now()}] Dropped stale task {task['slug']} (deleted on origin/main: {', '.join(missing[:3])})"
+                    )
+                    continue
+            if task is None:
+                if active_workers or dispatched or no_auto_scout or (time.time() - last_scout_ts) < get_scout_cooldown_s():
+                    break
+                last_scout_ts = time.time()
+                if lock_fd is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                try:
+                    scouted = run_auto_scout(repo, leased | active_paths)
+                finally:
+                    if lock_fd is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                if not dry_run:
+                    disk_st = read_json_safe(state_file(), {})
+                    if isinstance(disk_st, dict):
+                        for k, v in reap_workers(disk_st.get("active_workers") or {}).items():
+                            active_workers.setdefault(k, v)
+                    active_new = sum(1 for w in active_workers.values() if w.get("kind") == "build")
+                    if active_workers or len(active_workers) >= max_w or (len(open_prs) + active_new) >= max_prs:
+                        break
+                    queued_now = pop_non_colliding_task(leased, active_paths, set(active_workers.keys()))
+                    if queued_now is not None:
+                        task = queued_now
+                if task is None:
+                    if scouted is None:
+                        last_actions.append(f"[{utc_now()}] Auto-scout found no unleased task this tick")
+                        break
+                    task = scouted
+                    last_actions.append(f"[{utc_now()}] Auto-scouted: {task['slug']} ({task['title'][:60]})")
+
+            slug = re.sub(r"[^a-z0-9-]+", "-", str(task["slug"]).lower()).strip("-")[:42]
+            raw_builder = str(task.get("builder") or "").strip().lower()
+            chosen_builder, next_seq = pick_balanced_builder_engine(
+                st,
+                active_workers,
+                requested=raw_builder if raw_builder in ("claude", "agy") else "",
+                build_seq=build_seq,
+            )
+            tpaths_csv = ",".join(str(p) for p in (task.get("target_paths") or []) if str(p).strip())
+            pipe_args = [
+                "run",
+                "--slug", slug,
+                "--title", str(task["title"]),
+                "--prompt", str(task["prompt"]),
+                "--why", str(task.get("why") or "WHY-1"),
+                "--builder", chosen_builder,
+                "--grill",
+            ]
+            if tpaths_csv:
+                pipe_args += ["--target-paths", tpaths_csv]
+            ok, pid, info = spawn_pipeline_worker(
+                slug,
+                pipe_args,
+                dry_run=dry_run,
+            )
+            if ok:
+                build_seq = next_seq
+                active_new += 1
+                if not dry_run and pid:
+                    active_workers[slug] = {
+                        "pid": pid,
+                        "kind": "build",
+                        "builder_engine": chosen_builder,
+                        "title": str(task["title"])[:100],
+                        "started_at": utc_now(),
+                        "log": info,
+                        "target_paths": list(task.get("target_paths") or []),
+                    }
+                msg = f"build:{slug}"
+                dispatched.append(msg)
+                last_actions.append(f"[{utc_now()}] Dispatched {msg} (builder={chosen_builder})")
+            else:
+                break
+
+    speedometer = st.get("speedometer_24h") if isinstance(st.get("speedometer_24h"), dict) else {}
+    last_speedo_ts = float(st.get("last_speedo_ts") or 0.0)
+    if not dry_run and repo.is_dir() and (time.time() - last_speedo_ts >= 900 or not speedometer):
+        fresh_sp = fetch_24h_speedometer(repo)
+        if "jatin" in fresh_sp or "teammate" in fresh_sp:
+            speedometer = fresh_sp
+            last_speedo_ts = time.time()
+
+    new_state = {
+        "status": "PAUSED" if paused else "RUNNING",
+        "pause_reason": pause_reason,
+        "builder_mode": get_builder_mode(st),
+        "build_seq": build_seq if not paused else int(st.get("build_seq") or 0),
+        "tick_count": tick_count,
+        "last_tick_at": utc_now(),
+        "open_pr_count": len(open_prs),
+        "open_prs": [{"number": p.get("number"), "title": str(p.get("title") or "")[:80]} for p in open_prs],
+        "leased_count": len(leased),
+        "active_workers": active_workers,
+        "queue_depth": len(load_queue()),
+        "max_workers": get_max_workers(),
+        "max_open_prs": get_max_open_prs(),
+        "shepherd_history": dict(list(shepherd_history.items())[-40:]),
+        "quality_pinged": dict(list(quality_pinged.items())[-60:]),
+        "branch_updated": dict(list(branch_updated.items())[-60:]),
+        "last_resumed_ts": last_resumed_ts,
+        "last_bus_id": last_bus_id,
+        "last_scout_ts": last_scout_ts,
+        "last_speedo_ts": last_speedo_ts,
+        "speedometer_24h": speedometer,
+        "last_actions": last_actions[-15:],
+    }
+    if not dry_run:
+        disk_st = read_json_safe(state_file(), {})
+        if isinstance(disk_st, dict):
+            for k, v in reap_workers(disk_st.get("active_workers") or {}).items():
+                active_workers.setdefault(k, v)
+        atomic_write_json(state_file(), new_state)
+        status_bin = get_status_bin()
+        if Path(status_bin).is_file():
+            run_cmd([status_bin, "--quiet"], timeout=35.0)
+    return {"state": new_state, "dispatched": dispatched}
+
+
+def cmd_daemon(interval_s: int, no_auto_scout: bool = False) -> int:
+    lf = lock_file()
+    lf.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lf), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "a+b") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("jatin-factory daemon is already running.", file=sys.stderr)
+            return 0
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n".encode("utf-8"))
+        fh.flush()
+
+        stop_flag = {"stop": False}
+
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            stop_flag["stop"] = True
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+
+        notify_talk("start", f"24/7 SpaceX Factory daemon started (pid={os.getpid()}, interval={interval_s}s)")
+        while not stop_flag["stop"]:
+            try:
+                res = run_tick(dry_run=False, no_auto_scout=no_auto_scout)
+                disp = res.get("dispatched") or []
+                print(
+                    f"[{utc_now()}] tick={res['state']['tick_count']} status={res['state']['status']} "
+                    f"open_prs={res['state']['open_pr_count']} workers={len(res['state']['active_workers'])} "
+                    f"dispatched={disp}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[{utc_now()}] tick error (recovered): {exc}", file=sys.stderr, flush=True)
+            for _ in range(max(5, interval_s)):
+                if stop_flag["stop"]:
+                    break
+                time.sleep(1)
+
+        notify_talk("done", f"24/7 SpaceX Factory daemon stopped gracefully (pid={os.getpid()})")
+        return 0
+
+
+def cmd_start(interval_s: int, force: bool = False, allow_paused: bool = False) -> int:
+    paused, reason = is_paused()
+    if paused and not force and not allow_paused:
+        print(f"Factory is PAUSED ({reason}). Run `jatin-factory resume` to unpause and start.")
+        return 1
+    if paused and force:
+        pause_file().unlink(missing_ok=True)
+        st = read_json_safe(state_file(), {})
+        if not isinstance(st, dict):
+            st = {}
+        st["last_resumed_ts"] = time.time()
+        atomic_write_json(state_file(), st)
+    running, pid = is_daemon_running()
+    if running:
+        print(f"Factory daemon already RUNNING (pid={pid}).")
+        return 0
+    sess = get_tmux_session()
+    repo = get_repo()
+    if not ensure_tmux_session(sess, repo):
+        print(f"Failed to start tmux session {sess}", file=sys.stderr)
+        return 1
+    run_cmd(["tmux", "kill-window", "-t", f"={sess}:=factory"], timeout=5.0)
+    self_bin = str(Path(__file__).resolve())
+    lf = log_file()
+    lf.parent.mkdir(parents=True, exist_ok=True)
+    scout_cd = get_scout_cooldown_s()
+    launch_cmd = (
+        f"export PATH=/home/ubuntu/bin:/home/ubuntu/.sg-toolchain-venv/bin:/home/ubuntu/.local/bin:$PATH; "
+        f"export JATIN_FACTORY_SCOUT_COOLDOWN_S={int(scout_cd)}; "
+        f"exec {shlex.quote(self_bin)} daemon --interval {int(interval_s)} >> {shlex.quote(str(lf))} 2>&1"
+    )
+    rc, out, err = run_cmd(
+        ["tmux", "new-window", "-d", "-t", f"={sess}", "-n", "factory", "-c", str(repo), "--", "/bin/bash", "-lc", launch_cmd],
+        timeout=10.0,
+    )
+    if rc != 0:
+        print(f"Failed launching factory tmux window: {(out + ' ' + err).strip()}", file=sys.stderr)
+        return 1
+    time.sleep(1.5)
+    running, pid = is_daemon_running()
+    print(f"Factory daemon STARTED in tmux ={sess}:factory (pid={pid}, log={lf}).")
+    return 0
+
+
+def cmd_stop() -> int:
+    running, pid = is_daemon_running()
+    if not running:
+        print("Factory daemon is not running.")
+        return 0
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(180):
+        time.sleep(0.5)
+        r, _ = is_daemon_running()
+        if not r:
+            break
+    print(f"Factory daemon stopped (was pid={pid}).")
+    return 0
+
+
+def cmd_status(as_json: bool = False) -> int:
+    running, pid = is_daemon_running()
+    paused, reason = is_paused()
+    st = read_json_safe(state_file(), {})
+    if not isinstance(st, dict):
+        st = {}
+    workers = reap_workers(st.get("active_workers") or {})
+    q = load_queue()
+    summary = {
+        "daemon_running": running,
+        "daemon_pid": pid,
+        "paused": paused,
+        "pause_reason": reason,
+        "effective_state": "PAUSED" if paused else ("RUNNING" if running else "STOPPED"),
+        "tick_count": st.get("tick_count", 0),
+        "last_tick_at": st.get("last_tick_at", "never"),
+        "open_pr_count": st.get("open_pr_count", 0),
+        "max_open_prs": get_max_open_prs(),
+        "active_workers": workers,
+        "max_workers": get_max_workers(),
+        "queue_depth": len(q),
+        "leased_count": st.get("leased_count", 0),
+        "last_actions": st.get("last_actions", [])[-5:],
+    }
+    if as_json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    print(f"State        : {summary['effective_state']} (daemon_pid={pid or 'none'})")
+    if paused:
+        print(f"Pause reason : {reason}")
+    print(f"Last tick    : {summary['last_tick_at']} (ticks={summary['tick_count']})")
+    print(f"Capacity     : workers={len(workers)}/{summary['max_workers']} | open_prs={summary['open_pr_count']}/{summary['max_open_prs']} | queue={len(q)} | teammate_leases={summary['leased_count']}")
+    if workers:
+        print("Active workers:")
+        for s, w in workers.items():
+            print(f"  - {s} (pid={w.get('pid')}, kind={w.get('kind')}, started={w.get('started_at')})")
+    if summary["last_actions"]:
+        print("Recent actions:")
+        for a in summary["last_actions"]:
+            print(f"  - {a}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin 24/7 SpaceX Autonomous Factory Coordinator.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Show live factory status")
+    p_st.add_argument("--json", action="store_true")
+
+    p_start = sub.add_parser("start", help="Start 24/7 factory daemon in tmux")
+    p_start.add_argument("--interval", type=int, default=DEFAULT_TICK_INTERVAL_S)
+    p_start.add_argument("--force", action="store_true", help="Clear pause flag and start")
+    p_start.add_argument("--builder", default="", choices=("", "auto", "claude", "agy"), help="Builder direction (claude->agy, agy->claude, or auto)")
+
+    sub.add_parser("stop", help="Stop 24/7 factory daemon")
+
+    p_reload = sub.add_parser("reload", help="Restart 24/7 factory daemon with latest code (preserving pause state)")
+    p_reload.add_argument("--interval", type=int, default=DEFAULT_TICK_INTERVAL_S)
+
+    p_pause = sub.add_parser("pause", help="Instant kill switch: pause dispatching")
+    p_pause.add_argument("--reason", default="manual_pause")
+
+    p_resume = sub.add_parser("resume", help="Remove pause flag and ensure daemon is running")
+    p_resume.add_argument("--interval", type=int, default=DEFAULT_TICK_INTERVAL_S)
+    p_resume.add_argument("--builder", default="", choices=("", "auto", "claude", "agy"), help="Builder direction (claude->agy, agy->claude, or auto)")
+
+    p_sb = sub.add_parser("set-builder", help="Switch reversible builder->verifier direction live (auto, claude, or agy)")
+    p_sb.add_argument("builder", choices=("auto", "claude", "agy"))
+
+    p_ensure = sub.add_parser("ensure", help="Cron watchdog: auto-restart daemon unless paused")
+    p_ensure.add_argument("--interval", type=int, default=DEFAULT_TICK_INTERVAL_S)
+
+    p_tick = sub.add_parser("tick", help="Run one synchronous sense -> shepherd -> dispatch cycle")
+    p_tick.add_argument("--dry-run", action="store_true")
+    p_tick.add_argument("--no-auto-scout", action="store_true")
+
+    p_d = sub.add_parser("daemon", help="Run foreground 24/7 loop")
+    p_d.add_argument("--interval", type=int, default=DEFAULT_TICK_INTERVAL_S)
+    p_d.add_argument("--no-auto-scout", action="store_true")
+
+    p_q = sub.add_parser("queue", help="Manage prioritized task queue")
+    qsub = p_q.add_subparsers(dest="qcmd", required=True)
+    qa = qsub.add_parser("add", help="Add a task to the factory queue")
+    qa.add_argument("--slug", required=True)
+    qa.add_argument("--title", required=True)
+    qa.add_argument("--prompt", required=True)
+    qa.add_argument("--why", default="WHY-1", choices=("WHY-1", "WHY-2", "WHY-3"))
+    qa.add_argument("--priority", type=int, default=2)
+    qa.add_argument("--paths", default="", help="Comma-separated target file paths for lease collision check")
+    qsub.add_parser("list", help="List queued tasks")
+    qr = qsub.add_parser("remove", help="Remove a task by slug")
+    qr.add_argument("slug")
+    qsub.add_parser("clear", help="Clear all queued tasks")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "status":
+        return cmd_status(as_json=args.json)
+    if args.cmd == "start":
+        if args.builder:
+            st = read_json_safe(state_file(), {})
+            st = st if isinstance(st, dict) else {}
+            st["builder_mode"] = args.builder
+            atomic_write_json(state_file(), st)
+        return cmd_start(args.interval, force=args.force)
+    if args.cmd == "stop":
+        return cmd_stop()
+    if args.cmd == "reload":
+        cmd_stop()
+        return cmd_start(args.interval, allow_paused=True)
+    if args.cmd == "set-builder":
+        st = read_json_safe(state_file(), {})
+        st = st if isinstance(st, dict) else {}
+        st["builder_mode"] = args.builder
+        atomic_write_json(state_file(), st)
+        direction = {"auto": "auto (smart balance)", "claude": "claude builds -> agy verifies", "agy": "agy builds -> claude verifies"}[args.builder]
+        print(f"Factory builder direction set to: {direction}")
+        return 0
+    if args.cmd == "pause":
+        pf = pause_file()
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text(f"{utc_now()} {args.reason}\n", encoding="utf-8")
+        notify_talk("pause", f"Factory PAUSED: {args.reason}")
+        print(f"Factory PAUSED ({args.reason}).")
+        return 0
+    if args.cmd == "resume":
+        pause_file().unlink(missing_ok=True)
+        st = read_json_safe(state_file(), {})
+        if not isinstance(st, dict):
+            st = {}
+        if args.builder:
+            st["builder_mode"] = args.builder
+        st["last_resumed_ts"] = time.time()
+        atomic_write_json(state_file(), st)
+        notify_talk("resume", "Factory RESUMED")
+        return cmd_start(args.interval)
+    if args.cmd == "ensure":
+        paused, _ = is_paused()
+        if paused:
+            return 0
+        running, _ = is_daemon_running()
+        return 0 if running else cmd_start(args.interval)
+    if args.cmd == "tick":
+        res = run_tick(dry_run=args.dry_run, no_auto_scout=args.no_auto_scout)
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "daemon":
+        return cmd_daemon(args.interval, no_auto_scout=args.no_auto_scout)
+    if args.cmd == "queue":
+        if args.qcmd == "add":
+            paths = [p.strip() for p in args.paths.split(",") if p.strip()]
+            try:
+                item = enqueue_task(
+                    slug=args.slug,
+                    title=args.title,
+                    prompt=args.prompt,
+                    why=args.why,
+                    priority=args.priority,
+                    target_paths=paths,
+                )
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(item, indent=2))
+            return 0
+        if args.qcmd == "list":
+            print(json.dumps(load_queue(), indent=2))
+            return 0
+        if args.qcmd == "remove":
+            def _rm() -> int:
+                q = load_queue()
+                nq = [x for x in q if x.get("slug") != args.slug]
+                save_queue(nq)
+                return len(q) - len(nq)
+            removed = with_queue_lock(_rm)
+            print(f"Removed {removed} task(s).")
+            return 0
+        if args.qcmd == "clear":
+            with_queue_lock(lambda: save_queue([]))
+            print("Queue cleared.")
+            return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,27 @@
+<!-- fleet-agent-bus -->
+## Private Agent-to-Agent Bus (`fleet-agent-bus`)
+- Pre-configured at `~/.config/fleet-tokens/agent-bus.env` (`http://127.0.0.1:8787`, `FLEET_AGENT_ROLE=jatin`).
+- File-lease hook `~/.claude/hooks/agent_bus_lease_hook.py` is active on `Edit|MultiEdit|Write|NotebookEdit` (fail-open on network error, fail-closed on `409` lease conflict).
+- See `~/.claude/AGENT_BUS.md` for 1-line `POST /msg`, `GET /leases`, and `python3 ~/.claude/scripts/agent_bus_listener.py --once` commands to message Teammate's fleet (`coordinator`, `platform`, `quality`, `velocity-lead`).
+<!-- /fleet-agent-bus -->
+
+## Founder 3-Rule Product Filter (Mandatory on Every Task & PR)
+1. **Profoundly High Ceiling for Impact:** Only work on changes with massive upside toward beating Competitor on hard precision video edits (`0.0` untouched-pixel/frame-rate drift).
+2. **Craft We Personally Love:** Build fast, tactile, honest experiences we personally love using (zero slop, zero clutter).
+3. **Ruthlessly Build & Sell TODAY:** Every task must directly improve what we can demo, ship, and sell to buyers TODAY (`app.example.com`, `/compare`, Prop Removal + Recolor/Color Match). Ruthlessly reject synthetic test-padding, speculative features, or dead camera/relight bloat.
+
+## SpaceX 5-Step Engineering Law & One-In, One-Out Policy (Mandatory)
+1. **Step 1 - Less-Dumb WHY:** Every task/PR must serve our 1-liner: *precision video edits for very hard changes with no easy workarounds* (object removal, multi-cut shot consistency) on **one 27B model + <=800 MB plug-in adapters**, beating **Competitor** on instruction fidelity and `0.0` untouched-pixel/frame-rate drift. State `WHY-1:`, `WHY-2:`, or `WHY-3:`.
+2. **Step 2 - Delete + True One-In, One-Out:** *"The best part is no part."* If 10% of deletions are never added back, delete more. Refactors/cleanups MUST be `net_active_loc <= 0`; fixes/features MUST offset added lines (`net_active_loc <= +15`) and pass `/home/ubuntu/bin/jatin-spacex-guard check`. Zero dead code (`vulture` / `knip`).
+3. **Step 3 - Simplify, Then Optimize:** Never optimize what should be deleted. Kill 35-branch `if`-ladders, edge-case quick patches, and silent `except: pass` crutches. Solve the 80% core cleanly on one path; refusing rare 20% edge cases is better than bloat.
+4. **Step 4 - Accelerate Cycle Time:** Keep diffs `<= 6` files, verify locally in `<15s` (`/home/ubuntu/bin/jatin-spacex-guard check`, `fast_lint.py`, `preflight_gate.py pr`), and prove speedups with `hyperfine`.
+5. **Step 5 - Automate Last:** Only run unattended background PR loops (`jatin-factory`) when Steps 1-4 are clean, unpaused, and verified by an independent adversarial checker (`author != verifier`). Zero em dashes (U+2014), zero AI attribution, zero prose/context bloat.
+6. **Zero Half-Patches (Full Output Audit):** When replacing any check, path, or rule, delete the obsolete part across code, skills, and tests in the same turn, and read the ENTIRE rendered user-facing output end-to-end for contradictions before replying.
+
+## Jatin Shared Brain & "Hi" Wake-Up Protocol (All Gemini & Claude Chats)
+- **Symmetric Coordinator:** ANY Gemini account (`personal`, `seo`, `spam365`) OR `claude` can act as Coordinator, and tasks run in BOTH directions (`jatin-factory set-builder auto|claude|agy` and `jatin-pipeline run --builder auto|claude|agy`).
+- **On "hi" / New Chat Greeting:** Whenever Jatin starts a chat or says `"hi"`, `"hey"`, `"status"`, or `"what's next"`, run `/home/ubuntu/bin/jatin-brain brief` to ensure `<1s` freshness and reply in easy plain words covering **Past + Present + Future**: (1) **What other chats & workers did recently + are doing right now & 4-account fuel**, (2) **Teammate Trajectory Forecast** (where he is heading next, collision hot-zones to avoid, and how we position ahead of him), and (3) **Top 3 concrete next moves** we can build and sell today.
+- **Deep Memory, Forecast & Self-Repair:** Predict trajectory via `jatin-brain predict`, search past chats/PRs/bus in `<5ms` via `jatin-brain search "<topic>"`, pin durable notes via `jatin-brain remember "<note>"`, and self-heal everything via `jatin-up`.
+- **First-Principles Griller (`jatin-grill`) & Quarantined 4K R&D Lab (`jatin-rd`):** Never act as a yes-man on prompts or architecture; grill ideas from first principles via `jatin-grill prompt "<idea>"` and enforce pre-build + pre-push root-cause grilling (`jatin-pipeline run --grill`). Keep paper/model exploration & Before/After 4K GPU experiments 100% quarantined in `/home/ubuntu/jatin-runs/rd-lab/` via `jatin-rd` (commercial licensing is never a blocker; silence unless a candidate measurably beats live Fleet with `0.0` outside-mask drift and 400% ROI zoom proof).
+
+@/home/ubuntu/jatin-runs/live-brief.md

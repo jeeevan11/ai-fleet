@@ -1,0 +1,1149 @@
+#!/usr/bin/env python3
+"""Jatin's Tier-0 (zero-LLM) live cockpit & status updater (v3.3 hardened).
+
+Refreshes git remotes, checks open PRs, live fleet-agent-bus health/messages,
+all Claude Code profiles, AWS SSO expiry, and recent Claude background runs,
+then atomically writes ~/jatin_daily_status.md (overridable via JATIN_STATUS_OUT).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import fcntl
+import http.client
+import json
+import math
+import os
+import pwd
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Callable
+
+MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024
+MAX_ENV_FILE_BYTES = 65536
+MAX_DONE_BYTES = 4096
+MAX_HEALTH_BYTES = 4096
+DEFAULT_HTTP_TIMEOUT = 6.0
+MAX_TIMEOUT_SECONDS = 300.0
+
+
+class UnsafePathError(OSError):
+    """Raised when a target path is a symlink, FIFO, socket, device, or directory."""
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(errors="replace")
+            except Exception:
+                pass
+
+
+def _sanitize_surrogates(text: str) -> str:
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
+
+
+def _safe_home() -> Path:
+    env_home = os.environ.get("HOME", "").strip()
+    if env_home:
+        return Path(env_home)
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except Exception:
+        return Path("/home/ubuntu")
+
+
+def _env_path(key: str, default: Path) -> Path:
+    raw = os.environ.get(key, "").strip()
+    return Path(raw) if raw else default
+
+
+def _env_str(key: str, default: str) -> str:
+    raw = os.environ.get(key, "").strip()
+    return raw if raw else default
+
+
+def get_repo_path() -> Path:
+    return _env_path("JATIN_STATUS_REPO", Path("/home/ubuntu/github-repos/your-repo"))
+
+
+def get_out_file() -> Path:
+    return _env_path("JATIN_STATUS_OUT", Path("/home/ubuntu/jatin_daily_status.md"))
+
+
+def get_lock_file(out_file: Path | None = None) -> Path:
+    override = os.environ.get("JATIN_STATUS_LOCK", "").strip()
+    if override:
+        return Path(override)
+    target = out_file if out_file is not None else get_out_file()
+    return target.parent / f".{target.name}.lock"
+
+
+def get_runs_dir() -> Path:
+    return _env_path("JATIN_STATUS_RUNS_DIR", Path("/home/ubuntu/jatin-runs"))
+
+
+def get_bus_env_path() -> Path:
+    return _env_path("JATIN_BUS_ENV", _safe_home() / ".config" / "fleet-tokens" / "agent-bus.env")
+
+
+def get_bus_log_path() -> Path:
+    return _env_path(
+        "JATIN_BUS_LOG",
+        _safe_home() / ".claude" / "coordination" / "fleet" / "bus-events.jsonl",
+    )
+
+
+def get_bus_listener_path() -> Path | None:
+    if "JATIN_BUS_LISTENER" in os.environ:
+        raw = os.environ["JATIN_BUS_LISTENER"].strip()
+        if not raw or raw.lower() in ("none", "off", "0", "false"):
+            return None
+        return Path(raw)
+    if os.environ.get("JATIN_BUS_ENV", "").strip() or os.environ.get("JATIN_BUS_LOG", "").strip():
+        return None
+    default_listener = _safe_home() / ".claude" / "scripts" / "agent_bus_listener.py"
+    return default_listener if default_listener.is_file() else None
+
+
+def _http_timeout() -> float:
+    raw = os.environ.get("JATIN_STATUS_HTTP_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return min(val, MAX_TIMEOUT_SECONDS)
+        except ValueError:
+            pass
+    return DEFAULT_HTTP_TIMEOUT
+
+
+def _effective_timeout(default_timeout: float) -> float:
+    bounded_default = (
+        min(default_timeout, MAX_TIMEOUT_SECONDS)
+        if math.isfinite(default_timeout) and default_timeout > 0
+        else 15.0
+    )
+    raw = os.environ.get("JATIN_STATUS_CMD_TIMEOUT", "").strip()
+    if raw:
+        try:
+            cap = float(raw)
+            if math.isfinite(cap) and cap > 0:
+                return min(bounded_default, min(cap, MAX_TIMEOUT_SECONDS))
+        except ValueError:
+            pass
+    return bounded_default
+
+
+def _describe_non_regular_mode(mode: int) -> str:
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if stat.S_ISDIR(mode):
+        return "directory"
+    if stat.S_ISFIFO(mode):
+        return "FIFO/named pipe"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        return "device file"
+    return "non-regular file"
+
+
+def _ensure_existing_is_regular(path: Path) -> bool:
+    """Return True if path exists as a regular file, False if missing.
+
+    Raises UnsafePathError if path is a symlink (including dangling), FIFO,
+    directory, socket, or device file.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        kind = _describe_non_regular_mode(st.st_mode)
+        raise UnsafePathError(f"refusing to use {kind}: {_sanitize_surrogates(str(path))}")
+    return True
+
+
+def _open_regular_fd(path: Path, flags: int, mode: int = 0o644) -> int:
+    """Open path strictly as a regular file without following symlinks or blocking on FIFOs."""
+    _ensure_existing_is_regular(path)
+    open_flags = flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, open_flags, mode)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+            raise UnsafePathError(
+                f"refusing to open non-regular path or symlink: {_sanitize_surrogates(str(path))}"
+            ) from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            kind = _describe_non_regular_mode(st.st_mode)
+            raise UnsafePathError(f"refusing to use {kind}: {_sanitize_surrogates(str(path))}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if not env.get("HOME", "").strip():
+        env["HOME"] = str(_safe_home())
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return env
+
+
+def _oneline(text: object, max_len: int = 200) -> str:
+    s = "" if text is None else _sanitize_surrogates(str(text))
+    s = s.replace("\x00", "\\x00").replace("\r", " ").replace("\n", " ")
+    s = " ".join(s.split())
+    return s[:max_len]
+
+
+def _md_code(text: object) -> str:
+    s = "" if text is None else _sanitize_surrogates(str(text))
+    s = s.replace("\x00", "\\x00").replace("\r", " ").replace("\n", " ")
+    longest = 0
+    cur = 0
+    for ch in s:
+        if ch == "`":
+            cur += 1
+            if cur > longest:
+                longest = cur
+        else:
+            cur = 0
+    delim = "`" * (longest + 1)
+    if s.startswith("`") or s.endswith("`") or (s and s.strip() == ""):
+        return f"{delim} {s} {delim}"
+    return f"{delim}{s}{delim}"
+
+
+def _md_fence(content: str, lang: str = "text") -> list[str]:
+    clean = _sanitize_surrogates(content)
+    longest = 0
+    cur = 0
+    for ch in clean:
+        if ch == "`":
+            cur += 1
+            if cur > longest:
+                longest = cur
+        else:
+            cur = 0
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}{lang}", clean, fence]
+
+
+def run(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, str]:
+    eff_timeout = _effective_timeout(timeout)
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_subprocess_env(),
+            start_new_session=True,
+        )
+        out_b, err_b = proc.communicate(timeout=eff_timeout)
+        stdout = out_b.decode("utf-8", errors="replace").strip()
+        stderr = err_b.decode("utf-8", errors="replace").strip()
+        if proc.returncode == 0:
+            return 0, stdout if stdout else stderr
+        return proc.returncode, (stderr or stdout)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        return 124, f"timeout after {eff_timeout:.1f}s"
+    except Exception as exc:
+        return 1, f"error: {_sanitize_surrogates(str(exc))}"
+
+
+def _parse_json_dict_line(raw_line: bytes) -> dict | None:
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        ev = json.loads(stripped)
+    except UnicodeDecodeError:
+        try:
+            ev = json.loads(stripped.decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if not isinstance(ev, dict):
+        return None
+    return ev
+
+
+def _read_tail_jsonl(
+    path: Path,
+    limit: int,
+    predicate: Callable[[dict], bool] | None = None,
+    chunk_size: int = 65536,
+) -> list[dict]:
+    if limit <= 0:
+        return []
+    try:
+        fd = _open_regular_fd(path, os.O_RDONLY)
+    except (FileNotFoundError, UnsafePathError, OSError):
+        return []
+
+    results: list[dict] = []
+    try:
+        with os.fdopen(fd, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size == 0:
+                return []
+            pos = file_size
+            carry = b""
+            dropping_oversized = False
+            while pos > 0 and len(results) < limit:
+                read_size = min(chunk_size, pos)
+                pos -= read_size
+                f.seek(pos)
+                data = f.read(read_size)
+
+                if dropping_oversized:
+                    nl_idx = data.rfind(b"\n")
+                    if nl_idx == -1:
+                        continue
+                    data = data[:nl_idx]
+                    dropping_oversized = False
+                    carry = b""
+                    if not data:
+                        continue
+                    parts = data.split(b"\n")
+                    if pos > 0:
+                        carry = parts[0]
+                        complete_lines = parts[1:]
+                    else:
+                        complete_lines = parts
+                    for raw_ln in reversed(complete_lines):
+                        ev = _parse_json_dict_line(raw_ln)
+                        if ev is not None and (predicate is None or predicate(ev)):
+                            results.append(ev)
+                            if len(results) >= limit:
+                                break
+                    continue
+
+                buf = data + carry
+                parts = buf.split(b"\n")
+                if pos > 0:
+                    carry = parts[0]
+                    complete_lines = parts[1:]
+                else:
+                    carry = b""
+                    complete_lines = parts
+
+                for raw_ln in reversed(complete_lines):
+                    ev = _parse_json_dict_line(raw_ln)
+                    if ev is not None and (predicate is None or predicate(ev)):
+                        results.append(ev)
+                        if len(results) >= limit:
+                            break
+
+                if len(carry) > MAX_JSONL_LINE_BYTES:
+                    carry = b""
+                    dropping_oversized = True
+    except OSError:
+        return []
+
+    results.reverse()
+    return results
+
+
+def load_bus_env(env_path: Path) -> tuple[dict[str, str], str | None]:
+    """Parse KEY=VALUE pairs from agent-bus.env safely in pure Python (no shell)."""
+    try:
+        fd = _open_regular_fd(env_path, os.O_RDONLY)
+    except FileNotFoundError:
+        return {}, f"bus env file not found: {_sanitize_surrogates(str(env_path))}"
+    except (UnsafePathError, OSError) as exc:
+        return {}, f"cannot read bus env file: {_sanitize_surrogates(str(exc))}"
+
+    try:
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(MAX_ENV_FILE_BYTES + 1)
+    except OSError as exc:
+        return {}, f"cannot read bus env file: {_sanitize_surrogates(str(exc))}"
+
+    if len(raw) > MAX_ENV_FILE_BYTES:
+        return {}, "bus env file too large"
+    if b"\x00" in raw:
+        return {}, "malformed bus env file (null bytes)"
+
+    text = raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+    vals: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export") and len(line) > 6 and line[6].isspace():
+            line = line[6:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key or not all(ch.isalnum() or ch == "_" for ch in key):
+            continue
+        if val and val[0] in ("'", '"'):
+            quote = val[0]
+            end_q = val.find(quote, 1)
+            if end_q == -1:
+                return {}, f"unclosed quote for {key}"
+            trailing = val[end_q + 1 :].strip()
+            if trailing and not trailing.startswith("#"):
+                return {}, f"malformed quoted value for {key}"
+            val = val[1:end_q]
+        else:
+            for idx, ch in enumerate(val):
+                if ch == "#" and idx > 0 and val[idx - 1].isspace():
+                    val = val[:idx].rstrip()
+                    break
+        vals[key] = val
+
+    url = vals.get("FLEET_AGENT_BUS_URL", "").strip().rstrip("/")
+    token = vals.get("FLEET_AGENT_BUS_TOKEN", "").strip()
+    if not url or not token:
+        return {}, "missing FLEET_AGENT_BUS_URL or FLEET_AGENT_BUS_TOKEN"
+
+    if any(ord(ch) < 32 or ord(ch) >= 127 or ch.isspace() for ch in url):
+        return {}, "invalid characters in FLEET_AGENT_BUS_URL"
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return {}, "invalid FLEET_AGENT_BUS_URL scheme/host"
+    if parsed.query or parsed.fragment:
+        return {}, "FLEET_AGENT_BUS_URL must not contain query or fragment"
+    if parsed.username is not None or parsed.password is not None:
+        return {}, "FLEET_AGENT_BUS_URL must not contain userinfo"
+    try:
+        port = parsed.port
+    except ValueError:
+        return {}, "invalid port in FLEET_AGENT_BUS_URL"
+    if port is not None and not (1 <= port <= 65535):
+        return {}, "out-of-range port in FLEET_AGENT_BUS_URL"
+    if any(ord(ch) < 32 or ord(ch) >= 127 for ch in token):
+        return {}, "invalid characters in FLEET_AGENT_BUS_TOKEN"
+
+    vals["FLEET_AGENT_BUS_URL"] = url
+    vals["FLEET_AGENT_BUS_TOKEN"] = token
+    return vals, None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Redirect blocked ({code})",
+            headers,
+            fp,
+        )
+
+
+def check_bus_health(env_path: Path | None = None) -> str:
+    path = env_path if env_path is not None else get_bus_env_path()
+    vals, err = load_bus_env(path)
+    if err:
+        return "UNREACHABLE"
+
+    url = vals["FLEET_AGENT_BUS_URL"]
+    token = vals["FLEET_AGENT_BUS_TOKEN"]
+    req = urllib.request.Request(
+        f"{url}/health",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
+    try:
+        with opener.open(req, timeout=_http_timeout()) as resp:
+            status_code = getattr(resp, "status", 200)
+            if not (200 <= status_code < 300):
+                return "UNREACHABLE"
+            body = resp.read(MAX_HEALTH_BYTES).decode("utf-8", errors="replace").strip()
+            if token and token in body:
+                body = body.replace(token, "[REDACTED]")
+            clean_body = _oneline(body, 160)
+            return f"LIVE ({clean_body})" if clean_body else "LIVE"
+    except (
+        http.client.HTTPException,
+        urllib.error.URLError,
+        TimeoutError,
+        socket.timeout,
+        OSError,
+        ValueError,
+        OverflowError,
+        UnicodeError,
+    ):
+        return "UNREACHABLE"
+
+
+def _read_bounded_regular(path: Path, max_bytes: int) -> bytes | None:
+    """Read up to max_bytes from a regular non-symlink file, or return None if missing/non-regular."""
+    try:
+        fd = _open_regular_fd(path, os.O_RDONLY)
+    except (FileNotFoundError, UnsafePathError, OSError):
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            return f.read(max_bytes)
+    except OSError:
+        return None
+
+
+def summarize_runs(runs_dir: Path | None = None) -> list[str]:
+    target_dir = runs_dir if runs_dir is not None else get_runs_dir()
+    try:
+        if not target_dir.is_dir():
+            return ["- None yet"]
+        candidates: list[tuple[float, Path]] = []
+        for p in target_dir.glob("*.log"):
+            if p.name in ("wt-gc.log", "factory.log", "bus-daemon.log", "boot.log"):
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            candidates.append((st.st_mtime, p))
+    except OSError:
+        return ["- None yet"]
+
+    if not candidates:
+        return ["- None yet"]
+
+    # Resolve factory-<slug> run states accurately from factory-state.json & factory-metrics.jsonl
+    active_factory_slugs: set[str] = set()
+    st_raw = _read_bounded_regular(target_dir / "factory-state.json", 262144)
+    if st_raw:
+        try:
+            st_obj = json.loads(st_raw.decode("utf-8", errors="replace"))
+            if isinstance(st_obj, dict) and isinstance(st_obj.get("active_workers"), dict):
+                active_factory_slugs = set(st_obj["active_workers"].keys())
+        except ValueError:
+            pass
+    factory_outcomes: dict[str, str] = {}
+    for ev in _read_tail_jsonl(target_dir / "factory-metrics.jsonl", limit=40):
+        f_slug = str(ev.get("slug") or "").strip()
+        f_st = str(ev.get("status") or "").strip()
+        if f_slug and f_st:
+            net = ev.get("net_loc")
+            net_s = f", net={int(net):+d}L" if isinstance(net, (int, float)) else ""
+            factory_outcomes[f_slug] = f"DONE ({f_st}{net_s})"
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    out: list[str] = []
+    for _, log in candidates[:5]:
+        slug = log.stem
+        done = target_dir / f"{slug}.done"
+        try:
+            done_st = os.lstat(done)
+        except OSError:
+            done_st = None
+        if done_st is not None and stat.S_ISREG(done_st.st_mode):
+            raw_done = _read_bounded_regular(done, MAX_DONE_BYTES)
+            if raw_done is None:
+                state = "DONE (unreadable)"
+            else:
+                done_text = _oneline(raw_done.decode("utf-8", errors="replace"), 200)
+                state = f"DONE ({done_text})" if done_text else "DONE"
+        elif done_st is not None:
+            state = "DONE (invalid .done file)"
+        elif slug.startswith("factory-"):
+            f_key = slug[len("factory-"):]
+            if f_key in active_factory_slugs:
+                state = "RUNNING (active factory worker)"
+            elif f_key in factory_outcomes:
+                state = factory_outcomes[f_key]
+            else:
+                state = "DONE (completed factory worker)"
+        else:
+            state = "RUNNING or LEGACY (check log)"
+        out.append(f"- {_md_code(slug)}: {state} -> {_md_code(str(log))}")
+    return out or ["- None yet"]
+
+
+def summarize_factory(runs_dir: Path | None = None) -> list[str]:
+    """Read local jatin-factory state & metrics safely (zero extra network calls)."""
+    target_dir = runs_dir if runs_dir is not None else get_runs_dir()
+    pause_raw = _read_bounded_regular(target_dir / "FACTORY_PAUSED", 2048)
+    state_raw = _read_bounded_regular(target_dir / "factory-state.json", 262144)
+    st: dict[str, object] = {}
+    if state_raw:
+        try:
+            parsed = json.loads(state_raw.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                st = parsed
+        except ValueError:
+            st = {}
+
+    daemon_alive = False
+    lf = target_dir / ".factory.daemon.lock"
+    try:
+        fd = _open_regular_fd(lf, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                daemon_alive = True
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, UnsafePathError, OSError):
+        pass
+
+    if pause_raw is not None:
+        eff = f"PAUSED ({_oneline(pause_raw.decode('utf-8', errors='replace'), 80) or 'manual'})"
+    elif daemon_alive:
+        eff = "RUNNING (24/7 daemon alive)"
+    else:
+        eff = "STOPPED (run `jatin-factory start`)"
+
+    workers_raw = st.get("active_workers") if isinstance(st.get("active_workers"), dict) else {}
+    max_w = st.get("max_workers", 3)
+    max_p = st.get("max_open_prs", 3)
+    open_p = st.get("open_pr_count", 0)
+    q_depth = st.get("queue_depth", 0)
+    leased_n = st.get("leased_count", 0)
+    last_tick = _oneline(st.get("last_tick_at") or "never", 40)
+
+    out = [
+        f"- **Factory Loop:** {eff} | last_tick={_md_code(last_tick)}",
+        f"- **Capacity:** workers={len(workers_raw)}/{max_w} | open_prs={open_p}/{max_p} | queue={q_depth} | teammate_leases={leased_n}",
+    ]
+
+    sp = st.get("speedometer_24h") if isinstance(st.get("speedometer_24h"), dict) else {}
+    j_sp = sp.get("jatin") if isinstance(sp.get("jatin"), dict) else None
+    a_sp = sp.get("teammate") if isinstance(sp.get("teammate"), dict) else None
+    if j_sp or a_sp:
+        parts: list[str] = []
+        if j_sp:
+            jm = j_sp.get("median_min")
+            parts.append(
+                f"Jatin: {j_sp.get('merged_24h', 0)} merged"
+                + (f" (med {jm}m)" if jm is not None else "")
+                + f", net {int(j_sp.get('net_loc', 0)):+d} LOC"
+            )
+        if a_sp:
+            am = a_sp.get("median_min")
+            parts.append(
+                f"Teammate: {a_sp.get('merged_24h', 0)} merged"
+                + (f" (med {am}m)" if am is not None else "")
+                + f", net {int(a_sp.get('net_loc', 0)):+d} LOC"
+            )
+        out.append(f"- **24h Speedometer:** {' | '.join(parts)}")
+
+    metrics = _read_tail_jsonl(target_dir / "factory-metrics.jsonl", limit=3)
+    for m in metrics:
+        slug = _oneline(m.get("slug"), 40)
+        status = _oneline(m.get("status"), 24)
+        elapsed = m.get("elapsed_s", "?")
+        net_loc = m.get("net_loc")
+        loc_str = f" net={int(net_loc):+d}L" if isinstance(net_loc, int) else ""
+        ver = _oneline(m.get("verifier"), 32)
+        out.append(f"- Recent pipeline: {_md_code(slug)} `{status}` ({elapsed}s{loc_str}, verifier={_md_code(ver)})")
+
+    xray_raw = _read_bounded_regular(target_dir / "spacex-xray.json", 262144)
+    if xray_raw:
+        try:
+            xr = json.loads(xray_raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            xr = None
+        if isinstance(xr, dict):
+            rb = xr.get("repo_budget") if isinstance(xr.get("repo_budget"), dict) else {}
+            dead_py = xr.get("dead_python_90pct") if isinstance(xr.get("dead_python_90pct"), list) else []
+            top_ii = xr.get("top_idiot_index") if isinstance(xr.get("top_idiot_index"), list) else []
+            if rb:
+                out.append(
+                    f"- **SpaceX Repo Footprint:** active=`{rb.get('active_loc', '?')}L` "
+                    f"(`{rb.get('active_files', '?')}` files, `{rb.get('god_files_ge_400', 0)}` god>=400) | "
+                    f"tests=`{rb.get('tests_loc', '?')}L` | total=`{rb.get('total_repo_loc', '?')}L` | "
+                    f"dead_py_hits=`{len(dead_py)}`"
+                )
+            if top_ii:
+                sample = ", ".join(
+                    f"{_md_code(r.get('file', '?'))} (II={r.get('idiot_index', '?')})"
+                    for r in top_ii[:3]
+                    if isinstance(r, dict)
+                )
+                if sample:
+                    out.append(f"- **Top Idiot-Index Targets:** {sample}")
+    return out
+
+
+def summarize_bus() -> tuple[str, list[str]]:
+    listener = get_bus_listener_path()
+    if listener is not None and listener.is_file():
+        run([sys.executable, str(listener), "--once"], timeout=6.0)
+    status = check_bus_health(get_bus_env_path())
+    bus_log = get_bus_log_path()
+    events = _read_tail_jsonl(bus_log, limit=3)
+    recent: list[str] = []
+    for ev in events:
+        body = _oneline(ev.get("body", ""), 140)
+        eid = _oneline(ev.get("id"), 32)
+        sender = _oneline(ev.get("sender"), 64)
+        recipient = _oneline(ev.get("recipient"), 64)
+        recent.append(f"- {_md_code(f'#{eid}')} {_md_code(f'{sender} -> {recipient}')}: {body}")
+    return status, recent or ["- (no messages yet)"]
+
+
+def _md_fuel_bar(pct: int | None, width: int = 10) -> str:
+    if pct is None:
+        return "`██████████` LIVE"
+    filled = max(0, min(width, round((pct / 100.0) * width)))
+    bar = ("█" * filled) + ("░" * (width - filled))
+    tag = "Full" if pct >= 85 else ("Healthy" if pct >= 25 else "Reserve <25%")
+    return f"`{bar}` **{pct}%** ({tag})"
+
+
+def _build_visual_top_cards(runs_dir: Path) -> list[str]:
+    """Render clean visual fuel gauges, Mermaid system flow, chats, forecast, and Top 3 moves."""
+    brain_bin = Path("/home/ubuntu/bin/jatin-brain")
+    brain_data: dict[str, object] = {}
+    if brain_bin.is_file() and not os.environ.get("JATIN_STATUS_SKIP_FETCH"):
+        rc_b, out_b = run([sys.executable, str(brain_bin), "brief", "--json"], timeout=10.0)
+        if rc_b == 0 and out_b.strip():
+            try:
+                parsed = json.loads(out_b)
+                if isinstance(parsed, dict):
+                    brain_data = parsed
+            except ValueError:
+                brain_data = {}
+    if not brain_data:
+        return []
+
+    fs = brain_data.get("factory_state") if isinstance(brain_data.get("factory_state"), dict) else {}
+    f_status = str(fs.get("status") or "PAUSED").upper()
+    workers = fs.get("active_workers") if isinstance(fs.get("active_workers"), dict) else {}
+    leases = int(fs.get("leased_count") or 0)
+    sp = fs.get("speedometer_24h") if isinstance(fs.get("speedometer_24h"), dict) else {}
+    jsp = sp.get("jatin") if isinstance(sp.get("jatin"), dict) else {}
+    asp = sp.get("teammate") if isinstance(sp.get("teammate"), dict) else {}
+
+    ag = brain_data.get("active_gui") if isinstance(brain_data.get("active_gui"), dict) else {}
+    pg = ag.get("primary_gui") if isinstance(ag.get("primary_gui"), dict) else {}
+    surfaces = ag.get("connected_surfaces") if isinstance(ag.get("connected_surfaces"), list) else []
+    pg_eng = str(pg.get("engine") or "").lower()
+    pg_prof = str(pg.get("profile") or "")
+    pg_surface = _oneline(pg.get("surface", "Unknown GUI"), 48)
+    pg_email = _oneline(pg.get("email", ""), 40)
+    pg_model = _oneline(pg.get("model", "Auto"), 36)
+    standby_parts = []
+    for s in surfaces[1:]:
+        if isinstance(s, dict):
+            standby_parts.append(
+                f"{_oneline(s.get('surface', ''), 36)} (`{_oneline(s.get('email', ''), 32)}`, idle {_oneline(s.get('ago', ''), 12)})"
+            )
+    standby_note = f"Standby connected: {', '.join(standby_parts)}" if standby_parts else f"Active {pg.get('ago', 'now')} (background builds cushion this account)"
+
+    standby_keys = {
+        (str(s.get("engine") or "").lower(), str(s.get("profile") or ""))
+        for s in surfaces[1:]
+        if isinstance(s, dict)
+    }
+
+    def _gui_tag(eng: str, prof: str) -> str:
+        if pg_eng == eng and pg_prof == prof:
+            return " **`[ACTIVE GUI NOW]`**"
+        if (eng, prof) in standby_keys:
+            return " _(Standby GUI)_"
+        return ""
+
+    cq_raw = _read_bounded_regular(runs_dir / ".claude-quota-default.json", 4096)
+    cw, cw_used, cfh, cfab, c_rst = None, None, None, None, ""
+    if cq_raw:
+        try:
+            cqd = json.loads(cq_raw.decode("utf-8", errors="replace"))
+            cw = cqd.get("weekly_pct") if isinstance(cqd.get("weekly_pct"), int) else None
+            cw_used = cqd.get("weekly_used_pct") if isinstance(cqd.get("weekly_used_pct"), int) else None
+            cfh = cqd.get("fiveh_pct") if isinstance(cqd.get("fiveh_pct"), int) else None
+            cfab = cqd.get("fable_pct") if isinstance(cqd.get("fable_pct"), int) else None
+            c_rst = _oneline(cqd.get("resets", ""), 32)
+        except ValueError:
+            pass
+    c_fuel = _md_fuel_bar(cw)
+    if cw is not None and cw_used is not None:
+        c_fuel += f" · _{cw_used}% used_"
+    if cfh is not None:
+        c_burst = f"**{cfh}%**"
+    elif cfab is not None:
+        c_burst = f"**Fable {cfab}%**" + (f" _(resets {c_rst})_" if c_rst else "")
+    else:
+        c_burst = "**LIVE**"
+    c_healthy = (cw is None or cw >= 15) and (cfh is None or cfh >= 15)
+    c_role = ("Builder / Verifier / Boss" if c_healthy else "Protected Backup") + _gui_tag("claude", "default")
+
+    out: list[str] = [
+        "## At a Glance",
+        "| System Piece | Live State | Plain-English Meaning |",
+        "| :--- | :--- | :--- |",
+        f"| **Your Active GUI** | **`{pg_surface}`** | Signed into **`{pg_email}`** on `{pg_model}`. {standby_note} |",
+        f"| **24/7 PR Factory** | **`{f_status}`** (`{len(workers)}/4` workers) | {'50/50 Claude + Gemini builders running live' if f_status == 'RUNNING' else 'On standby (0 token burn; 50/50 Claude + Gemini builders ready)'} |",
+        "| **Teammate Walkie-Talkie** | **`LIVE (<5s push)`** | Instant freeze-brake + auto-reply active 24/7 |",
+        f"| **Teammate File Locks** | **`{leases} locked`** | {'Files Teammate is editing right now (auto-avoided)' if leases else 'Zero active file locks right now'} |",
+        f"| **24h PR Scoreboard** | **You: `{jsp.get('merged_24h', 0)}` PRs** (`{jsp.get('median_min', '?')}m`) | **Teammate: `{asp.get('merged_24h', 0)}` PRs** (`{asp.get('median_min', '?')}m` median) |",
+        "",
+        "## 4-Account AI Fuel Tank",
+        "| Account | Role | Weekly Fuel | 5h / Fable |",
+        "| :--- | :--- | :--- | :--- |",
+        f"| **Claude Ultra** (`user@example.com`) | {c_role} | {c_fuel} | {c_burst} |",
+    ]
+
+    labels = {
+        "personal": "Gemini `personal` (`account1@example.com`)",
+        "seo": "Gemini `seo` (`account2@example.com`)",
+        "spam365": "Gemini `spam365` (`account3@example.com`)",
+    }
+    for prof, title in labels.items():
+        w, fh = None, None
+        qraw = _read_bounded_regular(runs_dir / f".agy-quota-{prof}.json", 4096)
+        if qraw:
+            try:
+                qd = json.loads(qraw.decode("utf-8", errors="replace"))
+                w = qd.get("weekly_pct") if isinstance(qd.get("weekly_pct"), int) else None
+                fh = qd.get("fiveh_pct") if isinstance(qd.get("fiveh_pct"), int) else None
+            except ValueError:
+                pass
+        is_builder_healthy = (w is None or w >= 25) and (fh is None or fh >= 25)
+        base_role = "Builder / Verifier / Boss" if is_builder_healthy else "Protected Backup / Verifier"
+        role = f"{base_role}{_gui_tag('agy', prof)}"
+        fh_s = f"**{fh}%**" if fh is not None else "LIVE"
+        out.append(f"| {title} | {role} | {_md_fuel_bar(w)} | {fh_s} |")
+
+    out += [
+        "",
+        "## How Your System Flows Live",
+        "```mermaid",
+        "flowchart LR",
+        '  You["You (MacBook or Cloud Chat)"] --> Brain["Shared Brain (89ms Memory + Forecast)"]',
+        '  Brain --> Router["Traffic Cop (4-Account Fuel Router)"]',
+        '  Router --> Build["Builder AI (Claude and Gemini)"]',
+        '  Build --> Guard["SpaceX Anti-Bloat Guard (1-In 1-Out)"]',
+        '  Guard --> Verify["Rival AI Verifier (Cross-Company Check)"]',
+        '  Verify --> Merge["GitHub PR (~4s Auto-Merge)"]',
+        '  Brain <--> Bus["Teammate Fleet (Live Walkie-Talkie Bus)"]',
+        "```",
+    ]
+
+    fc = brain_data.get("forecast") if isinstance(brain_data.get("forecast"), dict) else {}
+    if fc:
+        out += [
+            "",
+            "## Teammate Forecast (Next 2-12 Hours)",
+            f"- **Where Teammate Is Now:** `{_oneline(fc.get('teammate_phase', 'Unknown'), 140)}`",
+            *([f"- **His Next Wave:** {_oneline(fc.get('announced_roadmap'), 240)}"] if fc.get("announced_roadmap") else []),
+            f"- **Folders to Avoid:** {_oneline(fc.get('hot_collision_summary', ''), 240)}",
+            f"- **Our Smart Move:** {_oneline(fc.get('intercept_strategy', ''), 340)}",
+        ]
+
+    suggestions = brain_data.get("suggestions") if isinstance(brain_data.get("suggestions"), list) else []
+    if suggestions:
+        out += ["", "## Top 3 Recommended Next Moves (Build & Sell Today)"]
+        for idx, s in enumerate(suggestions[:3], 1):
+            out.append(f"{idx}. {_oneline(s, 220)}")
+
+    chats = brain_data.get("recent_chats") if isinstance(brain_data.get("recent_chats"), list) else []
+    if chats:
+        out += [
+            "",
+            "## Recent Activity Across Your Chats",
+            "| When | Account | What You Asked | Latest Outcome |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        for c in chats[:4]:
+            if not isinstance(c, dict):
+                continue
+            when = "**LIVE NOW**" if c.get("active_now") else _oneline(c.get("ago", ""), 16)
+            eng = _md_code(_oneline(c.get("engine", ""), 24))
+            ask = _oneline(str(c.get("user_text") or "").replace("|", "/"), 65)
+            rep = _oneline(str(c.get("model_text") or "").replace("|", "/"), 75)
+            out.append(f"| {when} | {eng} | {ask} | {rep} |")
+
+    out.append("")
+    return out
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    _ensure_existing_is_regular(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe_content = _sanitize_surrogates(content)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{_sanitize_surrogates(path.name)}.",
+            suffix=".tmp",
+            dir=str(path.parent),
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(safe_content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
+        _ensure_existing_is_regular(path)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def build_report() -> str:
+    repo = get_repo_path()
+    runs_dir = get_runs_dir()
+    talk_bin = _env_str("JATIN_TALK_BIN", "/home/ubuntu/bin/jatin-talk")
+    dispatch_bin = _env_str("JATIN_DISPATCH_BIN", "/home/ubuntu/bin/jatin-dispatch")
+    agy_dispatch_bin = _env_str("JATIN_AGY_DISPATCH_BIN", "/home/ubuntu/bin/jatin-agy-dispatch")
+    pr_radar_script = _env_str("JATIN_PR_RADAR_SCRIPT", "/home/ubuntu/.sg-harness/bin/pr_radar.py")
+    tmux_session = _env_str("JATIN_TMUX_SESSION", "jatin-fleet")
+    aws_profile = _env_str("JATIN_AWS_PROFILE", "JatinVideoQA")
+    skip_fetch = os.environ.get("JATIN_STATUS_SKIP_FETCH", "").strip().lower() in ("1", "true", "yes")
+
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    if repo.is_dir() and not skip_fetch:
+        run(["git", "fetch", "origin", "--prune"], cwd=repo, timeout=20.0)
+
+    if repo.is_dir() and Path(pr_radar_script).is_file():
+        rc_radar, radar = run([sys.executable, pr_radar_script, "--mine"], cwd=repo, timeout=20.0)
+        if rc_radar != 0 and not radar:
+            radar = "(unavailable)"
+    else:
+        radar = "(unavailable)"
+
+    rc_prof, prof_out = run([dispatch_bin, "--list-profiles"], timeout=22.0)
+    if rc_prof == 0:
+        prof_lines = [_sanitize_surrogates(ln) for ln in prof_out.splitlines() if ln.strip()] or [
+            "- (unavailable)"
+        ]
+    else:
+        prof_lines = ["- (unavailable)"]
+
+    rc_gprof, gprof_out = run([agy_dispatch_bin, "--list-profiles"], timeout=30.0)
+    if rc_gprof == 0:
+        gprof_lines = [_sanitize_surrogates(ln) for ln in gprof_out.splitlines() if ln.strip()] or [
+            "- (none)"
+        ]
+    else:
+        gprof_lines = ["- (none)"]
+
+    rc_aws, _ = run(
+        ["aws", "sts", "get-caller-identity", "--profile", aws_profile, "--output", "text"],
+        timeout=8.0,
+    )
+    aws_ok = "LIVE" if rc_aws == 0 else "EXPIRED (tell Antigravity: refresh AWS)"
+    rc_iam, iam_arn = run(
+        ["aws", "sts", "get-caller-identity", "--query", "Arn", "--output", "text"],
+        timeout=8.0,
+    )
+    iam_line = f"LIVE (`{iam_arn.strip().split('/')[-2]}` auto-renewing EC2 role; no SSO login needed)" if (rc_iam == 0 and "/" in iam_arn) else ""
+
+    rc_talk, wt_talk = run([talk_bin, "read", "--last", "4"], timeout=5.0)
+    if rc_talk == 0:
+        talk_lines = [
+            f"- {_md_code(_oneline(ln, 300))}" for ln in wt_talk.splitlines() if ln.strip()
+        ] or ["- (no messages yet)"]
+    else:
+        talk_lines = ["- (unavailable)"]
+
+    bus_status, bus_lines = summarize_bus()
+
+    if repo.is_dir():
+        rc_wt, wt_list = run(["git", "worktree", "list"], cwd=repo, timeout=8.0)
+        wt_count: str | int = (
+            len([ln for ln in wt_list.splitlines() if ln.strip()]) if rc_wt == 0 else "unavailable"
+        )
+    else:
+        wt_count = "unavailable"
+
+    tmux_target = tmux_session if tmux_session.startswith("=") else f"={tmux_session}"
+    rc_tmux, tmux_wins = run(
+        ["tmux", "list-windows", "-t", tmux_target, "-F", "#I:#W"],
+        timeout=5.0,
+    )
+    tmux_line = (
+        ", ".join(_sanitize_surrogates(ln).strip() for ln in tmux_wins.splitlines() if ln.strip())
+        if rc_tmux == 0 and tmux_wins.strip()
+        else "not running"
+    )
+
+    visual_cards = _build_visual_top_cards(runs_dir)
+
+    lines = [
+        f"# Jatin Live Cockpit ({now})",
+        "_Auto-refreshes every 5 minutes (and live on bus events). Open Markdown Preview in Antigravity or run `jatin-watch` in terminal._",
+        "",
+        *visual_cards,
+        "<details>",
+        "<summary><b>Technical Details, Raw Logs & Open PR Radar (click to expand)</b></summary>",
+        "",
+        "## Health",
+        f"- **Private Agent Bridge:** {bus_status}",
+        f"- **AWS:** {iam_line}" if iam_line else f"- **AWS SSO ({_md_code(aws_profile)}):** {aws_ok}",
+        f"- **Active Worktrees:** {wt_count}",
+        f"- **tmux ({_md_code(tmux_session)}):** {tmux_line}",
+        "",
+        "## SpaceX Factory & 24h Speedometer (`jatin-factory`)",
+        *summarize_factory(runs_dir),
+        "",
+        "## Claude Code Profiles (`jatin-dispatch --list-profiles`)",
+        *prof_lines,
+        "",
+        "## Antigravity CLI Profiles (`jatin-agy-dispatch --list-profiles`)",
+        *gprof_lines,
+        "",
+        "## Jatin Agent Walkie-Talkie (`jatin-talk`)",
+        *talk_lines,
+        "",
+        "## Latest Agent Bridge Messages (`fleet-agent-bus`)",
+        *bus_lines,
+        "",
+        "## Recent Claude Code Runs",
+        *summarize_runs(runs_dir),
+        "",
+        "## Open PRs (`pr_radar --mine`)",
+        *_md_fence(radar or "(no output)", "text"),
+        "",
+        "</details>",
+        "",
+    ]
+    return _sanitize_surrogates("\n".join(lines))
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    ap = argparse.ArgumentParser(description="Jatin Tier-0 live cockpit and status updater.")
+    ap.add_argument("--quiet", action="store_true", help="Write status file only; do not print.")
+    args = ap.parse_args(argv)
+
+    out_file = get_out_file()
+    try:
+        _ensure_existing_is_regular(out_file)
+    except (UnsafePathError, OSError) as exc:
+        print(f"jatin-status: {_sanitize_surrogates(str(exc))}", file=sys.stderr)
+        return 1
+
+    lock_file = get_lock_file(out_file)
+    try:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = _open_regular_fd(lock_file, os.O_CREAT | os.O_RDWR, 0o644)
+    except (UnsafePathError, OSError) as exc:
+        print(
+            f"jatin-status: cannot open lock file {_sanitize_surrogates(str(lock_file))}: "
+            f"{_sanitize_surrogates(str(exc))}",
+            file=sys.stderr,
+        )
+        return 1
+
+    with os.fdopen(lock_fd, "a+b") as lf:
+        try:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("jatin-status: another instance is already running; skipping.", file=sys.stderr)
+                return 0
+
+            report = build_report()
+            try:
+                atomic_write_text(out_file, report)
+            except (UnsafePathError, OSError) as exc:
+                print(
+                    f"jatin-status: failed writing {_sanitize_surrogates(str(out_file))}: "
+                    f"{_sanitize_surrogates(str(exc))}",
+                    file=sys.stderr,
+                )
+                return 1
+
+            brain_bin = Path("/home/ubuntu/bin/jatin-brain")
+            if brain_bin.is_file():
+                subprocess.run(
+                    [sys.executable, str(brain_bin), "brief"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10.0,
+                    check=False,
+                )
+
+            if not args.quiet:
+                print(report)
+            return 0
+        finally:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        raise SystemExit(0)

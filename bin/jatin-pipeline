@@ -1,0 +1,1725 @@
+#!/usr/bin/env python3
+"""Jatin's SpaceX Autonomous Worker Pipeline (`jatin-pipeline`).
+
+Replicates Teammate's high-velocity build -> verify -> self-heal -> PR loop,
+upgraded with TRUE cross-engine adversarial verification (`author != verifier`:
+Claude Opus Builder <-> Antigravity Gemini 4 Neon Verifier), live Teammate
+Agent-Bus lease collision guards, and deterministic SpaceX One-In, One-Out
+gates (`bloat_budget_ratchet`, `fast_lint`, `preflight_gate`) BEFORE push.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+PROTECTED_EXACT = frozenset({
+    ".github/workflows/fleet-api.yml",
+    ".github/workflows/fleet-site.yml",
+    ".github/workflows/fleet-hub-sync.yml",
+    ".github/workflows/auto-merge.yml",
+    ".github/ci/auto_merge_policy.py",
+    "ops/fleet/receive.py",
+    "ops/fleet/promote.py",
+    "ops/fleet/blue_green.py",
+    "ops/fleet/check-product-routes.cjs",
+    "trial/edits/gateway.cjs",
+    "ops/switches/registry.json",
+})
+PROTECTED_PREFIXES = ("trial/api/", ".github/workflows/")
+
+AI_ATTRIBUTION_RE = re.compile(
+    r"(?:^|\b)(?:Co-Authored-By\s*:|Generated\s+(?:by|with)\s+(?:Claude|Anthropic|Gemini|Antigravity|AI|GPT|Codex))",
+    re.IGNORECASE | re.MULTILINE,
+)
+SLUG_RE = re.compile(r"[^a-z0-9-]+")
+WHY_RE = re.compile(r"\bWHY-[123]\b")
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+BUILDER_CLAUDE_TOOLS = ",".join([
+    "Agent",
+    "Read",
+    "Glob",
+    "Grep",
+    "Edit",
+    "Write",
+    "Bash(pytest *)",
+    "Bash(python3 *)",
+    "Bash(node *)",
+    "Bash(ast-grep *)",
+    "Bash(hyperfine *)",
+    "Bash(vulture *)",
+    "Bash(knip *)",
+    "Bash(jscpd *)",
+    "Bash(complexipy *)",
+    "Bash(radon *)",
+    "Bash(shellcheck *)",
+    "Bash(fd *)",
+    "Bash(rg *)",
+    "Bash(cloc *)",
+    "Bash(ruff *)",
+    "Bash(jatin-spacex-guard *)",
+    "Bash(/home/ubuntu/bin/jatin-spacex-guard *)",
+    "Bash(jatin-talk *)",
+    "Bash(/home/ubuntu/bin/jatin-talk *)",
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(git branch*)",
+    "Bash(git rev-parse*)",
+])
+
+VERIFIER_CLAUDE_TOOLS = ",".join([
+    "Agent",
+    "Read",
+    "Glob",
+    "Grep",
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(python3 *)",
+    "Bash(node *)",
+    "Bash(pytest *)",
+    "Bash(ast-grep *)",
+    "Bash(hyperfine *)",
+    "Bash(vulture *)",
+    "Bash(knip *)",
+    "Bash(jscpd *)",
+    "Bash(complexipy *)",
+    "Bash(radon *)",
+    "Bash(shellcheck *)",
+    "Bash(fd *)",
+    "Bash(rg *)",
+    "Bash(ruff *)",
+    "Bash(jatin-spacex-guard *)",
+    "Bash(/home/ubuntu/bin/jatin-spacex-guard *)",
+])
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get_home() -> Path:
+    return Path(os.environ.get("JATIN_REAL_HOME") or os.environ.get("HOME") or "/home/ubuntu")
+
+
+def get_repo() -> Path:
+    return Path(os.environ.get("JATIN_REPO") or "/home/ubuntu/github-repos/your-repo")
+
+
+def get_wt_root() -> Path:
+    override = os.environ.get("JATIN_WT_ROOT", "").strip()
+    if override:
+        return Path(override)
+    return get_repo() / ".claude" / "worktrees"
+
+
+def get_runs_dir() -> Path:
+    return Path(os.environ.get("JATIN_LOG_DIR") or (get_home() / "jatin-runs"))
+
+
+def get_bus_env_path() -> Path:
+    return Path(os.environ.get("JATIN_BUS_ENV") or (get_home() / ".config" / "fleet-tokens" / "agent-bus.env"))
+
+
+def get_talk_bin() -> str:
+    return os.environ.get("JATIN_TALK_BIN") or "/home/ubuntu/bin/jatin-talk"
+
+
+def get_auto_bin() -> str:
+    return os.environ.get("JATIN_AUTO_BIN") or "/home/ubuntu/bin/jatin-auto"
+
+
+def get_claude_bin() -> str:
+    return os.environ.get("JATIN_CLAUDE_BIN") or shutil.which("claude") or "/home/ubuntu/.local/bin/claude"
+
+
+def get_agy_bin() -> str:
+    default = get_home() / ".local" / "bin" / "agy"
+    return os.environ.get("JATIN_AGY_BIN") or (str(default) if default.is_file() else (shutil.which("agy") or str(default)))
+
+
+def get_agy_profiles_dir() -> Path:
+    return Path(os.environ.get("JATIN_AGY_PROFILES") or (get_home() / ".agy-profiles"))
+
+
+def sanitize_slug(raw: str) -> str:
+    s = SLUG_RE.sub("-", (raw or "").strip().lower()).strip("-")
+    s = re.sub(r"-{2,}", "-", s)[:42].strip("-")
+    if not s:
+        raise ValueError(f"Invalid empty task slug from {raw!r}")
+    return s
+
+
+def norm_repo_path(path: str) -> str:
+    p = (path or "").strip().replace("\\", "/")
+    if p.startswith("file:"):
+        p = p[5:]
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def is_protected_path(path: str) -> bool:
+    p = norm_repo_path(path)
+    if not p:
+        return False
+    return p in PROTECTED_EXACT or any(p.startswith(pref) for pref in PROTECTED_PREFIXES)
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    stdin_text: str | None = None,
+    timeout: float = 120.0,
+) -> tuple[int, str, str]:
+    """Run a command in its own process group and reap all children on timeout."""
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        in_b = stdin_text.encode("utf-8", errors="replace") if stdin_text is not None else None
+        out_b, err_b = proc.communicate(input=in_b, timeout=timeout)
+        return (
+            proc.returncode,
+            out_b.decode("utf-8", errors="replace"),
+            err_b.decode("utf-8", errors="replace"),
+        )
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=1.0)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        return 124, "", f"Timed out after {timeout:.0f}s: {cmd[0]}"
+    except FileNotFoundError as exc:
+        return 127, "", f"Command not found: {exc.filename or cmd[0]}"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file() or path.is_symlink():
+        return out
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = raw.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.startswith("export "):
+                ln = ln[7:].strip()
+            if "=" not in ln:
+                continue
+            k, v = ln.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        return {}
+    return out
+
+
+def fetch_active_leases(timeout: float = 4.0) -> tuple[bool, list[dict[str, Any]]]:
+    """Fetch live fleet-agent-bus leases. Fails open on network error."""
+    env = parse_env_file(get_bus_env_path())
+    url = (os.environ.get("FLEET_AGENT_BUS_URL") or env.get("FLEET_AGENT_BUS_URL") or "").rstrip("/")
+    token = os.environ.get("FLEET_AGENT_BUS_TOKEN") or env.get("FLEET_AGENT_BUS_TOKEN") or ""
+    if not url or not token:
+        return False, []
+    req = urllib.request.Request(
+        f"{url}/leases",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(262144).decode("utf-8", errors="replace"))
+        leases = data.get("leases") if isinstance(data, dict) else []
+        if not isinstance(leases, list):
+            return False, []
+        return True, [x for x in leases if isinstance(x, dict)]
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False, []
+
+
+def foreign_leased_paths(leases: list[dict[str, Any]], self_role: str = "jatin") -> set[str]:
+    """Return normalized file paths currently leased by other hosts/agents (e.g. Teammate's fleet)."""
+    out: set[str] = set()
+    now = time.time()
+    my_host = os.uname().nodename.lower() if hasattr(os, "uname") else ""
+    role_l = self_role.lower()
+    for item in leases:
+        exp = item.get("expires_at")
+        if isinstance(exp, (int, float)) and exp > 0 and exp < now:
+            continue
+        owner = str(item.get("owner") or "").strip().lower()
+        if owner:
+            if owner == role_l or owner.startswith(f"{role_l}:"):
+                continue
+            if my_host and (owner == my_host or owner.startswith(f"{my_host}:")):
+                continue
+        p = norm_repo_path(str(item.get("path") or ""))
+        if p:
+            out.add(p)
+    return out
+
+
+def notify_talk(sender: str, kind: str, msg: str, *, bridge_to: str = "") -> None:
+    talk_bin = get_talk_bin()
+    if not Path(talk_bin).is_file():
+        return
+    clean = " ".join(msg.replace("\u2014", "-").split())[:600]
+    run_cmd([talk_bin, "send", "--from", sender, "--to", "all", "--kind", kind, "--", clean], timeout=10.0)
+    if bridge_to:
+        run_cmd([talk_bin, "bridge", "--to", bridge_to, clean], timeout=12.0)
+
+
+def append_metric(record: dict[str, Any]) -> None:
+    runs_dir = get_runs_dir()
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    path = runs_dir / "factory-metrics.jsonl"
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return
+    except FileNotFoundError:
+        pass
+    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o644)
+    except OSError:
+        return
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def resolve_diff_base(wt: Path, base_ref: str = "origin/main") -> str:
+    """Resolve merge-base(base_ref, HEAD) so advancing origin/main never pollutes worktree diffs."""
+    rc, out, _ = run_cmd(["git", "merge-base", base_ref, "HEAD"], cwd=wt, timeout=15.0)
+    mb = out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
+    return mb or base_ref
+
+
+def detect_changed_files(wt: Path, base_ref: str = "origin/main") -> list[str]:
+    files: set[str] = set()
+    diff_base = resolve_diff_base(wt, base_ref)
+    rc1, out1, _ = run_cmd(["git", "diff", "--name-only", diff_base], cwd=wt, timeout=20.0)
+    if rc1 == 0:
+        files.update(norm_repo_path(ln) for ln in out1.splitlines() if ln.strip())
+    rc2, out2, _ = run_cmd(["git", "status", "--porcelain"], cwd=wt, timeout=20.0)
+    if rc2 == 0:
+        for ln in out2.splitlines():
+            if len(ln) >= 4:
+                raw = ln[3:].strip()
+                if " -> " in raw:
+                    raw = raw.split(" -> ", 1)[1].strip()
+                p = norm_repo_path(raw)
+                if p:
+                    files.add(p)
+    return sorted(f for f in files if f)
+
+
+def get_full_diff(wt: Path, base_ref: str = "origin/main") -> str:
+    diff_base = resolve_diff_base(wt, base_ref)
+    _, tracked, _ = run_cmd(["git", "diff", diff_base], cwd=wt, timeout=25.0)
+    # Include newly created untracked files cleanly
+    _, untracked_out, _ = run_cmd(["git", "ls-files", "--others", "--exclude-standard"], cwd=wt, timeout=15.0)
+    extras: list[str] = []
+    for rel in untracked_out.splitlines():
+        rel = rel.strip()
+        if not rel:
+            continue
+        p = wt / rel
+        if p.is_file() and not p.is_symlink() and p.stat().st_size <= 65536:
+            body = p.read_text(encoding="utf-8", errors="replace")
+            added = "\n".join(f"+{line}" for line in body.splitlines())
+            extras.append(f"diff --git a/{rel} b/{rel}\nnew file\n+++ b/{rel}\n{added}\n")
+    return tracked + ("\n" + "\n".join(extras) if extras else "")
+
+
+def get_verifier_diff(wt: Path, base_ref: str = "origin/main", *, long_line_limit: int = 1200) -> str:
+    """Return full diff, compacting >1200-char minified single-line hunks (like cinema.css) into rule-level word diffs."""
+    full = get_full_diff(wt, base_ref)
+    if not any(len(ln) > long_line_limit for ln in full.splitlines()):
+        return full
+    diff_base = resolve_diff_base(wt, base_ref)
+    blocks = re.split(r"(?=^diff --git )", full, flags=re.MULTILINE)
+    out_blocks: list[str] = []
+    for blk in blocks:
+        if not blk.strip():
+            continue
+        if not any(len(ln) > long_line_limit for ln in blk.splitlines()):
+            out_blocks.append(blk.rstrip("\n"))
+            continue
+        m = re.match(r"^diff --git a/(.+?) b/(.+?)$", blk.splitlines()[0])
+        rel = m.group(2) if m else ""
+        rc_w, wdiff, _ = (
+            run_cmd(
+                ["git", "diff", "--word-diff=plain", "--word-diff-regex=[^;{}]+|[;{}]", diff_base, "--", rel],
+                cwd=wt,
+                timeout=20.0,
+            )
+            if rel
+            else (1, "", "")
+        )
+        spans = [s.group(0) for s in re.finditer(r".{0,120}(?:\[-.*?-\]|\{\+.*?\+\}).{0,120}", wdiff)] if rc_w == 0 else []
+        if spans:
+            hdr = "\n".join(blk.splitlines()[:4])
+            body = "\n...\n".join(spans)
+            out_blocks.append(f"{hdr}\n@@ minified-rule-word-diff ({len(spans)} changed span(s)) @@\n{body}")
+        else:
+            out_blocks.append(blk.rstrip("\n"))
+    return "\n".join(out_blocks) + "\n"
+
+
+def scan_diff_hygiene(diff_text: str) -> list[str]:
+    """Check added lines for em dashes (U+2014) or AI attribution slop."""
+    issues: list[str] = []
+    em_dash_hits = 0
+    attr_hits = 0
+    for ln in diff_text.splitlines():
+        if not ln.startswith("+") or ln.startswith("+++"):
+            continue
+        content = ln[1:]
+        if "\u2014" in content:
+            em_dash_hits += 1
+        if AI_ATTRIBUTION_RE.search(content):
+            attr_hits += 1
+    if em_dash_hits:
+        issues.append(f"Found {em_dash_hits} added line(s) containing forbidden em dash (U+2014). Replace with '-' or ':'.")
+    if attr_hits:
+        issues.append(f"Found {attr_hits} added line(s) containing forbidden AI attribution text.")
+    return issues
+
+
+def diff_loc_delta(wt: Path, base_ref: str = "origin/main") -> tuple[int, int]:
+    diff_base = resolve_diff_base(wt, base_ref)
+    rc, out, _ = run_cmd(["git", "diff", "--numstat", diff_base], cwd=wt, timeout=20.0)
+    adds = dels = 0
+    if rc == 0:
+        for ln in out.splitlines():
+            parts = ln.split("\t")
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                adds += int(parts[0])
+                dels += int(parts[1])
+    _, untracked_out, _ = run_cmd(["git", "ls-files", "--others", "--exclude-standard"], cwd=wt, timeout=15.0)
+    for rel in untracked_out.splitlines():
+        p = wt / rel.strip()
+        if p.is_file() and not p.is_symlink():
+            try:
+                adds += len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                pass
+    return adds, dels
+
+
+def sync_worktree_to_base(wt: Path, base_ref: str = "origin/main") -> bool:
+    """Fast-forward uncommitted worktree HEAD to base_ref if base_ref advanced concurrently."""
+    if not (wt / ".git").exists():
+        return True
+    rc_h, head_sha, _ = run_cmd(["git", "rev-parse", "HEAD"], cwd=wt, timeout=10.0)
+    rc_b, base_sha, _ = run_cmd(["git", "rev-parse", base_ref], cwd=wt, timeout=10.0)
+    if rc_h != 0 or rc_b != 0 or not head_sha.strip() or not base_sha.strip():
+        return True
+    if head_sha.strip() == base_sha.strip():
+        return True
+    rc_mb, mb_sha, _ = run_cmd(["git", "merge-base", "HEAD", base_ref], cwd=wt, timeout=10.0)
+    if rc_mb != 0 or mb_sha.strip() != head_sha.strip():
+        return True
+    rc_rb, _, _ = run_cmd(["git", "rebase", "--autostash", base_ref], cwd=wt, timeout=30.0)
+    if rc_rb != 0:
+        run_cmd(["git", "rebase", "--abort"], cwd=wt, timeout=10.0)
+        return False
+    return True
+
+
+def run_deterministic_gates(
+    wt: Path,
+    *,
+    base_ref: str = "origin/main",
+    leased_paths: set[str] | None = None,
+    allow_protected: bool = False,
+    title: str = "",
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Run all zero-LLM deterministic SpaceX gates inside the worktree."""
+    errors: list[str] = []
+    if not sync_worktree_to_base(wt, base_ref=base_ref):
+        return False, [f"Rebase onto {base_ref} conflicted while syncing uncommitted worktree."], {"changed_files": []}
+    changed = detect_changed_files(wt, base_ref=base_ref)
+    if not changed:
+        return False, ["No file changes detected relative to base branch."], {"changed_files": []}
+
+    if not allow_protected:
+        prot = [f for f in changed if is_protected_path(f)]
+        if prot:
+            errors.append(f"Modified protected path(s) not allowed in autonomous lane: {', '.join(prot)}")
+
+    if leased_paths:
+        overlap = sorted(set(changed) & leased_paths)
+        if overlap:
+            errors.append(f"File collision with active Teammate fleet leases: {', '.join(overlap)}")
+
+    diff_text = get_full_diff(wt, base_ref=base_ref)
+    errors.extend(scan_diff_hygiene(diff_text))
+
+    receipts: dict[str, Any] = {"changed_files": changed, "checks": {}}
+    if errors:
+        return False, errors, receipts
+
+    # 1. Bloat budget ratchet (SpaceX One-In, One-Out)
+    bloat_script = wt / "ops" / "dev" / "bloat_budget_ratchet.py"
+    if bloat_script.is_file():
+        rc, out, err = run_cmd([sys.executable, str(bloat_script), "--check"], cwd=wt, timeout=60.0)
+        summary = (out or err).strip().splitlines()[-1] if (out or err).strip() else f"rc={rc}"
+        receipts["checks"]["bloat_budget_ratchet"] = {"ok": rc == 0, "summary": summary[:220]}
+        if rc != 0:
+            errors.append(f"bloat_budget_ratchet FAILED (One-In, One-Out rule):\n{(out + '\n' + err).strip()[-800:]}")
+
+    # 2. Fast lint
+    lint_script = wt / ".github" / "ci" / "fast_lint.py"
+    if lint_script.is_file():
+        rc, out, err = run_cmd([sys.executable, str(lint_script)], cwd=wt, timeout=90.0)
+        receipts["checks"]["fast_lint"] = {"ok": rc == 0}
+        if rc != 0:
+            errors.append(f"fast_lint FAILED:\n{(out + '\n' + err).strip()[-1000:]}")
+
+    # 3. Preflight gate
+    preflight = wt / "ops" / "dev" / "preflight_gate.py"
+    if preflight.is_file():
+        rc, out, err = run_cmd([sys.executable, str(preflight), "pr"], cwd=wt, timeout=120.0)
+        receipts["checks"]["preflight_gate"] = {"ok": rc == 0}
+        if rc != 0:
+            errors.append(f"preflight_gate pr FAILED:\n{(out + '\n' + err).strip()[-1000:]}")
+
+    # 4. Targeted JS & Python tests for touched files
+    js_tests = [f for f in changed if f.endswith(".test.cjs") and (wt / f).is_file()]
+    if js_tests:
+        rc, out, err = run_cmd(["node", "--test", *js_tests], cwd=wt, timeout=120.0)
+        receipts["checks"]["node_tests"] = {"ok": rc == 0, "files": js_tests}
+        if rc != 0:
+            errors.append(f"Targeted node --test FAILED:\n{(out + '\n' + err).strip()[-1000:]}")
+
+    py_tests = [
+        f for f in changed
+        if (f.endswith("_test.py") or Path(f).name.startswith("test_")) and f.endswith(".py") and (wt / f).is_file()
+    ]
+    if py_tests:
+        rc, out, err = run_cmd([sys.executable, "-m", "pytest", "-q", *py_tests], cwd=wt, timeout=120.0)
+        receipts["checks"]["pytest"] = {"ok": rc == 0, "files": py_tests}
+        if rc != 0:
+            errors.append(f"Targeted pytest FAILED:\n{(out + '\n' + err).strip()[-1000:]}")
+
+    sh_files = [f for f in changed if f.endswith(".sh") and (wt / f).is_file()]
+    shellcheck_bin = shutil.which("shellcheck")
+    if sh_files and shellcheck_bin:
+        rc, out, err = run_cmd([shellcheck_bin, "-S", "error", *sh_files], cwd=wt, timeout=30.0)
+        receipts["checks"]["shellcheck"] = {"ok": rc == 0, "files": sh_files}
+        if rc != 0:
+            errors.append(f"shellcheck FAILED on shell scripts:\n{(out + '\n' + err).strip()[-800:]}")
+
+    # 5. SpaceX 5-Step & True One-In, One-Out Per-Diff Guard
+    spacex_guard = Path(os.environ.get("JATIN_SPACEX_GUARD_BIN") or "/home/ubuntu/bin/jatin-spacex-guard")
+    if spacex_guard.is_file():
+        sg_cmd = [sys.executable, str(spacex_guard), "check", "--worktree", str(wt), "--base", base_ref]
+        if title:
+            sg_cmd += ["--title", title]
+        rc, out, err = run_cmd(sg_cmd, cwd=wt, timeout=35.0)
+        receipts["checks"]["spacex_guard"] = {"ok": rc == 0}
+        if rc != 0:
+            try:
+                parsed_sg = json.loads(out)
+                sg_errs = parsed_sg.get("errors") or [out]
+            except ValueError:
+                sg_errs = [(out + "\n" + err).strip()[-800:]]
+            errors.extend(f"SpaceX Guard: {e}" for e in sg_errs)
+
+    return len(errors) == 0, errors, receipts
+
+
+def _read_active_gui_agy_profile() -> str:
+    """Return the Antigravity profile currently active in Jatin's GUI so background workers cushion it."""
+    gui_file = get_runs_dir() / "active-gui.json"
+    if not gui_file.is_file():
+        return ""
+    try:
+        data = json.loads(gui_file.read_text(encoding="utf-8"))
+        pg = data.get("primary_gui") if isinstance(data, dict) else {}
+        if isinstance(pg, dict) and pg.get("active_now") and str(pg.get("engine") or "").lower() == "agy":
+            return str(pg.get("profile") or "").strip()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def best_cushioned_agy_profile(min_pct: int = 15, fallback: str = "personal") -> str:
+    """Pick the healthiest Gemini Ultra profile while cushioning Jatin's active GUI account first."""
+    runs_dir = get_runs_dir()
+    prof_root = get_agy_profiles_dir()
+    active_gui_prof = _read_active_gui_agy_profile()
+    scored: list[tuple[int, float, float, str]] = []
+    if prof_root.is_dir():
+        for p in sorted(prof_root.iterdir()):
+            if not p.is_dir() or p.name.startswith("."):
+                continue
+            qfile = runs_dir / f".agy-quota-{p.name}.json"
+            if not qfile.is_file():
+                continue
+            try:
+                qd = json.loads(qfile.read_text(encoding="utf-8"))
+                w = qd.get("weekly_pct")
+                f = qd.get("fiveh_pct")
+                if isinstance(w, (int, float)) and isinstance(f, (int, float)) and w >= min_pct and f >= min_pct:
+                    is_idle = 1 if p.name != active_gui_prof else 0
+                    scored.append((is_idle, float(w), float(f), p.name))
+            except (OSError, ValueError):
+                continue
+    if scored:
+        scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        return scored[0][3]
+    return fallback
+
+
+def _claude_fable_healthy(min_pct: int = 25) -> bool:
+    """Return True when cached `/usage` telemetry shows >= min_pct Fable quota remaining."""
+    if os.environ.get("JATIN_DISABLE_FABLE_PROMOTE") == "1":
+        return False
+    qfile = get_runs_dir() / ".claude-quota-default.json"
+    if not qfile.is_file():
+        return False
+    try:
+        qd = json.loads(qfile.read_text(encoding="utf-8"))
+        fp = qd.get("fable_pct")
+        wp = qd.get("weekly_pct")
+        if isinstance(wp, (int, float)) and wp < 15:
+            return False
+        return bool(qd.get("ok")) and isinstance(fp, (int, float)) and fp >= min_pct
+    except (OSError, ValueError):
+        return False
+
+
+def choose_engine(requested: str, *, kind: str = "standard", built_by: str = "") -> dict[str, str]:
+    """Query jatin-auto for optimal engine/profile/model, or honor explicit override."""
+    if requested in ("claude", "agy"):
+        if requested == "claude":
+            use_fable = kind in ("hard", "verify") and _claude_fable_healthy(25)
+            return {
+                "engine": "claude",
+                "profile": "default",
+                "model": "fable" if use_fable else "opus",
+                "effort": "ultracode" if use_fable else ("xhigh" if kind in ("hard", "verify") else "high"),
+            }
+        min_q = 25 if kind in ("hard", "standard") else 15
+        return {
+            "engine": "agy",
+            "profile": best_cushioned_agy_profile(min_pct=min_q, fallback="personal"),
+            "model": "gemini-4-neon-xhigh" if kind in ("hard", "verify") else "gemini-4-neon-high",
+            "effort": "xhigh" if kind in ("hard", "verify") else "high",
+        }
+
+    auto_bin = get_auto_bin()
+    cmd = [auto_bin, kind, "--dry-run"]
+    if built_by:
+        cmd += ["--built-by", built_by]
+    rc, out, _ = run_cmd(cmd, timeout=25.0)
+    if rc == 0 and out.strip():
+        try:
+            data = json.loads(out)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and str(data.get("engine") or "").lower() in ("claude", "agy"):
+            eng = str(data["engine"]).lower()
+            return {
+                "engine": eng,
+                "profile": str(data.get("profile") or ("default" if eng == "claude" else "personal")),
+                "model": str(data.get("model") or ("opus" if eng == "claude" else "gemini-4-neon-high")),
+                "effort": str(data.get("effort") or ("xhigh" if kind in ("hard", "verify") else "high")).lower(),
+            }
+        # Fallback regex for non-JSON test stubs
+        parsed: dict[str, str] = {}
+        for ln in out.splitlines():
+            m = re.search(r'"?engine"?\s*[:=]\s*"?([a-zA-Z0-9_-]+)"?', ln, re.IGNORECASE)
+            if m and "engine" not in parsed:
+                parsed["engine"] = m.group(1).lower()
+            m = re.search(r'"?profile"?\s*[:=]\s*"?([a-zA-Z0-9._-]+)"?', ln, re.IGNORECASE)
+            if m and "profile" not in parsed:
+                parsed["profile"] = m.group(1)
+            m = re.search(r'"?model"?\s*[:=]\s*"?([a-zA-Z0-9._-]+)"?', ln, re.IGNORECASE)
+            if m and "model" not in parsed:
+                parsed["model"] = m.group(1)
+            m = re.search(r'"?effort"?\s*[:=]\s*"?([a-zA-Z0-9_-]+)"?', ln, re.IGNORECASE)
+            if m and "effort" not in parsed:
+                parsed["effort"] = m.group(1).lower()
+        if parsed.get("engine") in ("claude", "agy"):
+            return {
+                "engine": parsed["engine"],
+                "profile": parsed.get("profile") or ("default" if parsed["engine"] == "claude" else "personal"),
+                "model": parsed.get("model") or ("opus" if parsed["engine"] == "claude" else "gemini-4-neon-high"),
+                "effort": parsed.get("effort") or ("xhigh" if kind in ("hard", "verify") else "high"),
+            }
+
+    # Clean deterministic fallback honoring cross-engine author != verifier
+    if kind == "verify" and built_by == "claude":
+        prof_dir = get_agy_profiles_dir() / "personal"
+        if prof_dir.is_dir() and Path(get_agy_bin()).is_file():
+            return {"engine": "agy", "profile": "personal", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+    if kind == "verify" and built_by == "agy":
+        return {"engine": "claude", "profile": "default", "model": "opus", "effort": "xhigh"}
+    return {"engine": "claude", "profile": "default", "model": "opus", "effort": "high"}
+
+
+def pick_least_busy_healthy_agy_profile(preferred: str) -> tuple[str, Any]:
+    """Spread concurrent agy calls across healthy (>=15% weekly & 5h) profiles, cushioning active GUI first."""
+    runs_dir = get_runs_dir()
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    prof_root = get_agy_profiles_dir()
+    active_gui_prof = _read_active_gui_agy_profile()
+    healthy_idle: list[tuple[float, float, str]] = []
+    healthy_gui: list[tuple[float, float, str]] = []
+    any_quota_file = False
+
+    if prof_root.is_dir():
+        for p in sorted(prof_root.iterdir()):
+            if not p.is_dir() or p.name.startswith("."):
+                continue
+            qfile = runs_dir / f".agy-quota-{p.name}.json"
+            if not qfile.is_file():
+                continue
+            any_quota_file = True
+            try:
+                qd = json.loads(qfile.read_text(encoding="utf-8"))
+                w = qd.get("weekly_pct")
+                f = qd.get("fiveh_pct")
+                if isinstance(w, (int, float)) and isinstance(f, (int, float)) and w >= 15 and f >= 15:
+                    if p.name == active_gui_prof:
+                        healthy_gui.append((float(w), float(f), p.name))
+                    else:
+                        healthy_idle.append((float(w), float(f), p.name))
+            except (OSError, ValueError):
+                continue
+
+    healthy_idle.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    healthy_gui.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    healthy_set = {x[2] for x in healthy_idle} | {x[2] for x in healthy_gui}
+
+    candidates: list[str] = []
+    if not any_quota_file:
+        candidates = [preferred or "personal"]
+    else:
+        if preferred and preferred in healthy_set and preferred != active_gui_prof:
+            candidates.append(preferred)
+        for _, _, pname in healthy_idle:
+            if pname not in candidates:
+                candidates.append(pname)
+        for _, _, pname in healthy_gui:
+            if pname not in candidates:
+                candidates.append(pname)
+        if not candidates:
+            candidates = [preferred or "personal"]
+
+    for prof in candidates:
+        lock_path = runs_dir / f".agy-profile-{prof}.flock"
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            fh = os.fdopen(fd, "a+b")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return prof, fh
+            except BlockingIOError:
+                fh.close()
+                continue
+        except OSError:
+            continue
+    return candidates[0], None
+
+
+def invoke_ai(
+    *,
+    engine: str,
+    profile: str,
+    model: str,
+    effort: str,
+    prompt: str,
+    cwd: Path,
+    read_only: bool = False,
+    timeout: float = 480.0,
+) -> tuple[int, str]:
+    """Run headless Claude Code or Antigravity CLI (agy) directly inside cwd."""
+    env = os.environ.copy()
+    env["PATH"] = f"/home/ubuntu/bin:/home/ubuntu/.sg-toolchain-venv/bin:/home/ubuntu/.local/bin:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if "/.claude/worktrees/" in str(cwd).replace("\\", "/"):
+        env["FLEET_AGENT_ROLE"] = f"pipeline-{cwd.name}"
+
+    if engine == "claude":
+        if profile and profile != "default":
+            env["CLAUDE_CONFIG_DIR"] = str(get_home() / ".claude-profiles" / profile)
+        tools = VERIFIER_CLAUDE_TOOLS if read_only else BUILDER_CLAUDE_TOOLS
+        chosen_model = model or "opus"
+        chosen_effort = effort or "high"
+        cmd = [
+            get_claude_bin(),
+            "-p",
+            "--effort", chosen_effort,
+            "--model", chosen_model,
+        ]
+        if chosen_model.lower() == "fable":
+            cmd += ["--fallback-model", "opus,sonnet"]
+        elif chosen_model.lower() == "opus":
+            cmd += ["--fallback-model", "sonnet"]
+        cmd += [
+            "--strict-mcp-config",
+            "--mcp-config", '{"mcpServers":{}}',
+            "--permission-mode", "plan" if read_only else "acceptEdits",
+            "--allowedTools", tools,
+        ]
+        rc, out, err = run_cmd(cmd, cwd=cwd, env=env, stdin_text=prompt, timeout=timeout)
+        return rc, (out + ("\n" + err if err else "")).strip()
+
+    if engine == "agy":
+        chosen_prof, lock_fh = pick_least_busy_healthy_agy_profile(profile or "personal")
+        try:
+            prof_dir = get_agy_profiles_dir() / chosen_prof
+            if prof_dir.is_dir():
+                env["HOME"] = str(prof_dir)
+            agy_model = model or ("gemini-4-carbon-high" if read_only else "gemini-4-neon-high")
+            m_low = agy_model.lower()
+            if m_low.endswith("-xhigh"):
+                agy_effort = "xhigh"
+            elif m_low.endswith("-high"):
+                agy_effort = "high"
+            elif m_low.endswith("-medium"):
+                agy_effort = "medium"
+            elif m_low.endswith("-low"):
+                agy_effort = "low"
+            else:
+                agy_effort = effort or "high"
+            cmd = [
+                get_agy_bin(),
+                "--model", agy_model,
+                "--mode", "plan" if read_only else "accept-edits",
+                "--effort", agy_effort,
+                "--dangerously-skip-permissions",
+                *(() if read_only else ("--disable-slash-commands",)),
+                "--print-timeout", f"{max(30, int(timeout))}s",
+                f"-p={prompt}",
+            ]
+            rc, out, err = run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+            return rc, (out + ("\n" + err if err else "")).strip()
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                lock_fh.close()
+
+    return 2, f"Unsupported engine: {engine}"
+
+
+def parse_verifier_json(text: str) -> dict[str, Any] | None:
+    """Extract the last valid verifier JSON object from model output."""
+    candidates = JSON_FENCE_RE.findall(text or "")
+    if not candidates:
+        # Also try scanning raw braces from the end
+        start = (text or "").rfind("{")
+        while start != -1:
+            end = (text or "").rfind("}")
+            if end > start:
+                candidates.append((text or "")[start:end + 1])
+                break
+            start = (text or "").rfind("{", 0, start)
+    for raw in reversed(candidates):
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "verdict" in obj:
+            verdict = str(obj.get("verdict") or "").strip().upper()
+            if verdict in ("PASS", "FAIL"):
+                return {
+                    "verdict": verdict,
+                    "p0_count": int(obj.get("p0_count", 0 if verdict == "PASS" else 1)),
+                    "p1_count": int(obj.get("p1_count", 0)),
+                    "root_cause_verified": bool(obj.get("root_cause_verified", verdict == "PASS")),
+                    "why_tag": str(obj.get("why_tag") or "WHY-1").strip(),
+                    "pr_title": str(obj.get("pr_title") or "").strip(),
+                    "summary": str(obj.get("summary") or "").strip(),
+                    "issues": [str(x) for x in (obj.get("issues") or []) if str(x).strip()],
+                    "needs_teammate_review": bool(obj.get("needs_teammate_review", False)),
+                    "review_reason": str(obj.get("review_reason") or "").strip(),
+                }
+    return None
+
+
+def build_builder_prompt(
+    *,
+    title: str,
+    task_prompt: str,
+    why_tag: str,
+    leased_paths: set[str],
+    repair_feedback: str = "",
+    allow_protected: bool = False,
+) -> str:
+    lease_block = (
+        "\n".join(f"  - {p}" for p in sorted(leased_paths)[:25])
+        if leased_paths
+        else "  (none)"
+    )
+    prot_rule = (
+        "- NEVER edit .github/workflows/* (protected paths allowed ONLY where explicitly requested for @TeammateBalbin review)."
+        if allow_protected
+        else "- NEVER edit protected files (trial/api/*, .github/workflows/*, gateway.cjs, registry.json)."
+    )
+    parts = [
+        f"Task: {title}",
+        f"Alignment: {why_tag} (SpaceX 5-step + One-In, One-Out rule).",
+        "",
+        "Instructions:",
+        task_prompt,
+        "",
+        "Strict Engineering Rules:",
+        "- Keep changes small, surgical, and net-negative or zero-bloat (/home/ubuntu/bin/jatin-spacex-guard check MUST pass).",
+        prot_rule,
+        "- NEVER edit any file currently leased by Teammate's fleet:",
+        lease_block,
+        "- ZERO em dashes (U+2014) anywhere in code, comments, or strings. Use '-' or ':' instead.",
+        "- ZERO AI attribution anywhere.",
+        "- Run local tests + python3 .github/ci/fast_lint.py + python3 ops/dev/preflight_gate.py pr + /home/ubuntu/bin/jatin-spacex-guard check before finishing.",
+        "- Do NOT run git commit or git push (the outer pipeline handles commit/verify/push after your edits).",
+    ]
+    if repair_feedback:
+        parts += [
+            "",
+            "REPAIR FEEDBACK FROM GATE / INDEPENDENT VERIFIER (fix EVERY item cleanly):",
+            repair_feedback,
+        ]
+    return "\n".join(parts)
+
+
+def build_verifier_prompt(
+    *,
+    title: str,
+    why_tag: str,
+    changed_files: list[str],
+    diff_text: str,
+    gate_receipts: dict[str, Any],
+    task_prompt: str = "",
+) -> str:
+    clipped_diff = diff_text[:55000]
+    if len(diff_text) > 55000:
+        clipped_diff += "\n... [diff truncated at 55KB] ..."
+    spec_lines = [f"Requested Task Specification: {task_prompt.strip()[:1800]}"] if task_prompt.strip() else []
+    return "\n".join([
+        "You are an INDEPENDENT ADVERSARIAL VERIFIER (author != verifier) reviewing a PR before push.",
+        "Your job is to FIND real bugs, regressions, edge cases, dead code, bloat, or missing tests.",
+        "EXECUTION BUDGET: The complete diff vs origin/main and deterministic gate receipts are already embedded below.",
+        "Make ZERO tool calls if the diff is self-contained, or at most 2 targeted read_file/grep calls ONLY to verify direct callers of a changed symbol.",
+        "NEVER read .github/workflows or unrelated modules, NEVER create markdown/plan artifacts, and Do NOT edit any files. Return ONLY one fenced JSON block.",
+        "",
+        f"Task Title: {title}",
+        f"WHY Tag: {why_tag}",
+        *spec_lines,
+        f"Changed Files: {', '.join(changed_files)}",
+        f"Local Deterministic Gates Passed: {json.dumps(gate_receipts.get('checks', {}), sort_keys=True)}",
+        "",
+        "Diff vs origin/main:",
+        "```diff",
+        clipped_diff,
+        "```",
+        "",
+        "Check for:",
+        "1. Real P0/P1 bugs, race conditions, null/edge crashes, or broken callers.",
+        "2. Dead code, speculative toggles, or unnecessary complexity (violating SpaceX simplicity).",
+        "3. Founder 3-Rule Filter: High impact ceiling, lovable craft, and ruthlessly build-and-sellable TODAY (zero dead camera/relight bloat, zero synthetic busywork).",
+        "4. Any forbidden em dash (U+2014), AI attribution, or fake/tautological test assertions.",
+        "5. Co-founder human review gate (`needs_teammate_review`): set `true` whenever a PR adds any new visible UI button/CTA, alters or removes a visible user-facing product flow, updates public /compare showcase clips/copy, or touches shared backend/engine architecture (ops/world4d/, ops/unified-hub/, ops/dev/). Agent-bus messages never waive human review; keep `false` only for surgical bugfixes, tests, and dead-code deletions that preserve existing visible UI flows.",
+        "6. First-Principles Input-to-Output & Root-Cause Grill (`root_cause_verified`): verify the diff solves the true bedrock root cause on ONE clean code path from input to output rather than slapping on a symptom band-aid (silent `except: pass`, unverified fallback toggle, or multi-branch patch leaving dead/duplicate branches behind). Set `root_cause_verified: false` and `verdict: \"FAIL\"` if it is a symptom band-aid or misses the requested input specification.",
+        "",
+        "Output format (MANDATORY fenced JSON block):",
+        "```json",
+        '{',
+        '  "verdict": "PASS or FAIL",',
+        '  "p0_count": 0,',
+        '  "p1_count": 0,',
+        '  "root_cause_verified": true,',
+        f'  "why_tag": "{why_tag}",',
+        '  "pr_title": "fix(scope): WHY-1 concise title under 72 chars",',
+        '  "summary": "1-2 plain sentences of verified proof (zero em dashes)",',
+        '  "needs_teammate_review": false,',
+        '  "review_reason": "",',
+        '  "issues": []',
+        '}',
+        "```",
+    ])
+
+
+def clean_pr_title(raw_title: str, why_tag: str) -> str:
+    t = " ".join((raw_title or "").replace("\u2014", "-").split()).strip()
+    t = AI_ATTRIBUTION_RE.sub("", t).strip()
+    if not WHY_RE.search(t):
+        if ":" in t:
+            head, tail = t.split(":", 1)
+            t = f"{head.strip()}: {why_tag} {tail.strip()}"
+        else:
+            t = f"fix(trial): {why_tag} {t}"
+    return t[:110].strip()
+
+
+def prepare_worktree_new(repo: Path, wt_root: Path, slug: str) -> tuple[bool, Path, str, str]:
+    branch = f"feat/{slug}"
+    wt = wt_root / slug
+    run_cmd(["git", "fetch", "origin", "main", "--quiet"], cwd=repo, timeout=45.0)
+    if wt.exists():
+        run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, timeout=20.0)
+    run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=15.0)
+    run_cmd(["git", "branch", "-D", branch], cwd=repo, timeout=10.0)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    rc, out, err = run_cmd(
+        ["git", "worktree", "add", "-b", branch, str(wt), "origin/main"],
+        cwd=repo,
+        timeout=60.0,
+    )
+    if rc != 0:
+        return False, wt, branch, (out + "\n" + err).strip()
+    return True, wt, branch, ""
+
+
+def prepare_worktree_pr(repo: Path, wt_root: Path, pr_num: int) -> tuple[bool, Path, str, str]:
+    rc, out, err = run_cmd(
+        ["gh", "pr", "view", str(pr_num), "--json", "headRefName,title,state"],
+        cwd=repo,
+        timeout=20.0,
+    )
+    if rc != 0:
+        return False, wt_root, "", f"gh pr view failed: {(out + ' ' + err).strip()}"
+    try:
+        info = json.loads(out)
+    except ValueError as exc:
+        return False, wt_root, "", f"Invalid gh pr view JSON: {exc}"
+    if str(info.get("state") or "").upper() != "OPEN":
+        return False, wt_root, "", f"PR #{pr_num} is not OPEN (state={info.get('state')})"
+    branch = str(info.get("headRefName") or "").strip()
+    if not branch or branch == "main":
+        return False, wt_root, "", f"Unsafe PR headRefName: {branch!r}"
+
+    wt = wt_root / f"fix-pr-{pr_num}"
+    run_cmd(["git", "fetch", "origin", "main", branch, "--quiet"], cwd=repo, timeout=45.0)
+    if wt.exists():
+        run_cmd(["git", "worktree", "remove", "--force", str(wt)], cwd=repo, timeout=20.0)
+    run_cmd(["git", "worktree", "prune"], cwd=repo, timeout=15.0)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    rc, out2, err2 = run_cmd(
+        ["git", "worktree", "add", "-B", branch, str(wt), f"origin/{branch}"],
+        cwd=repo,
+        timeout=60.0,
+    )
+    if rc != 0:
+        return False, wt, branch, (out2 + "\n" + err2).strip()
+    return True, wt, branch, str(info.get("title") or f"Fix PR #{pr_num}")
+
+
+def commit_and_push(
+    wt: Path,
+    *,
+    branch: str,
+    commit_msg: str,
+    force_with_lease: bool = False,
+) -> tuple[bool, str]:
+    _, cur_branch, _ = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=wt, timeout=10.0)
+    if cur_branch.strip() in ("", "main", "HEAD"):
+        return False, f"Refusing to commit/push on branch {cur_branch.strip()!r}"
+
+    safe_msg = AI_ATTRIBUTION_RE.sub("", commit_msg.replace("\u2014", "-")).strip()
+    rc_add, out_add, err_add = run_cmd(["git", "add", "-A"], cwd=wt, timeout=20.0)
+    if rc_add != 0:
+        return False, f"git add failed: {(out_add + ' ' + err_add).strip()}"
+
+    rc_c, out_c, err_c = run_cmd(["git", "commit", "-m", safe_msg], cwd=wt, timeout=30.0)
+    if rc_c != 0 and "nothing to commit" not in (out_c + err_c).lower():
+        return False, f"git commit failed: {(out_c + ' ' + err_c).strip()}"
+
+    push_cmd = ["git", "push", "-u", "origin", branch]
+    if force_with_lease:
+        push_cmd.insert(2, "--force-with-lease")
+    rc_p, out_p, err_p = run_cmd(push_cmd, cwd=wt, timeout=60.0)
+    if rc_p != 0:
+        return False, f"git push failed: {(out_p + ' ' + err_p).strip()}"
+    _, sha, _ = run_cmd(["git", "rev-parse", "--short=8", "HEAD"], cwd=wt, timeout=10.0)
+    return True, sha.strip()
+
+
+TEAMMATE_REVIEW_PREFIXES = ("ops/world4d/", "ops/unified-hub/", "ops/dev/", "ops/lane/", ".github/ci/")
+
+
+def evaluate_teammate_review_need(
+    changed_files: list[str],
+    verdict: dict[str, Any] | None,
+    force_review: bool = False,
+) -> tuple[bool, str]:
+    """Decide if a PR should hold auto-merge and explicitly tag @TeammateBalbin + his fleet."""
+    if force_review:
+        return True, "explicitly flagged for co-founder review"
+    normed = [norm_repo_path(f) for f in (changed_files or []) if norm_repo_path(f)]
+    shared_hits = [f for f in normed if f.startswith(TEAMMATE_REVIEW_PREFIXES)]
+    if shared_hits:
+        return True, f"touches shared backend/infra ({', '.join(shared_hits[:3])})"
+    if verdict and verdict.get("needs_teammate_review"):
+        reason = str(verdict.get("review_reason") or "verifier requested co-founder product/arch check").strip()
+        return True, reason.replace("\u2014", "-")
+    return False, ""
+
+
+def request_teammate_review(wt: Path, pr_ref: int | str) -> tuple[bool, str]:
+    """Tag @TeammateBalbin as formal GitHub reviewer on PRs needing co-founder sign-off."""
+    ref = str(pr_ref or "").strip()
+    if not ref or not ref.isdigit():
+        return False, "missing numeric pr_ref"
+    rc, out, err = run_cmd(
+        ["gh", "api", "-X", "POST", f"repos/your-org/your-repo/pulls/{ref}/requested_reviewers", "-f", "reviewers[]=TeammateBalbin"],
+        cwd=wt,
+        timeout=25.0,
+    )
+    return rc == 0, (out or err).strip()
+
+
+def enable_auto_merge(wt: Path, pr_ref: int | str) -> tuple[bool, str]:
+    """Arm GitHub native auto-merge (squash + delete-branch) so green PRs land in ~4s."""
+    ref = str(pr_ref or "").strip()
+    if not ref:
+        return False, "missing pr_ref"
+    rc, out, err = run_cmd(
+        ["gh", "pr", "merge", ref, "--auto", "--squash", "--delete-branch"],
+        cwd=wt,
+        timeout=25.0,
+    )
+    return rc == 0, (out or err).strip()
+
+
+def extract_pr_number(pr_url: str, fallback: int | None = None) -> int | None:
+    if fallback is not None:
+        return fallback
+    m = re.search(r"/pull/(\d+)\b", pr_url or "")
+    return int(m.group(1)) if m else None
+
+
+def open_or_update_pr(
+    wt: Path,
+    *,
+    branch: str,
+    title: str,
+    why_tag: str,
+    summary: str,
+    changed_files: list[str],
+    adds: int,
+    dels: int,
+    builder_label: str,
+    verifier_label: str,
+    gate_receipts: dict[str, Any],
+    pr_num: int | None = None,
+    draft: bool = False,
+    review_reason: str = "",
+) -> tuple[bool, str]:
+    safe_title = clean_pr_title(title, why_tag)
+    safe_summary = AI_ATTRIBUTION_RE.sub("", summary.replace("\u2014", "-")).strip()
+    checks_list = ", ".join(
+        f"{k}=PASS" for k, v in (gate_receipts.get("checks") or {}).items() if isinstance(v, dict) and v.get("ok")
+    ) or "local gates PASS"
+    body_lines = [
+        f"{why_tag}: {safe_summary}",
+        "",
+        "## Diff & Proof",
+        f"- Files ({len(changed_files)}): {', '.join(f'`{f}`' for f in changed_files[:10])}",
+        f"- Line delta: `+{adds}` / `-{dels}` (net `{adds - dels:+d}` LOC)",
+        f"- Local gates: {checks_list}",
+        f"- Independent verification (`author != verifier`): PASS ({builder_label} -> {verifier_label}, p0=0, p1=0)",
+    ]
+    if review_reason:
+        safe_reason = AI_ATTRIBUTION_RE.sub("", review_reason.replace("\u2014", "-")).strip()
+        body_lines += [
+            "",
+            f"## Co-Founder Review Requested",
+            f"cc @TeammateBalbin - auto-merge held for your review ({safe_reason}).",
+        ]
+    body_text = "\n".join(body_lines)
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+        tf.write(body_text)
+        body_path = Path(tf.name)
+    try:
+        if pr_num is not None:
+            rc, out, err = run_cmd(
+                ["gh", "pr", "comment", str(pr_num), "--body-file", str(body_path)],
+                cwd=wt,
+                timeout=30.0,
+            )
+            return rc == 0, (out or err).strip()
+        cmd = [
+            "gh", "pr", "create",
+            "--base", "main",
+            "--head", branch,
+            "--title", safe_title,
+            "--body-file", str(body_path),
+        ]
+        if draft:
+            cmd.append("--draft")
+        rc, out, err = run_cmd(cmd, cwd=wt, timeout=30.0)
+        return rc == 0, (out or err).strip()
+    finally:
+        body_path.unlink(missing_ok=True)
+
+
+def _load_grill_module() -> Any | None:
+    grill_path = Path(os.environ.get("JATIN_GRILL_BIN") or "/home/ubuntu/bin/jatin-grill")
+    if not grill_path.is_file():
+        return None
+    import importlib.machinery
+    import importlib.util
+
+    loader = importlib.machinery.SourceFileLoader("jatin_grill_embedded", str(grill_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def run_pre_build_grill(
+    *,
+    title: str,
+    task_prompt: str,
+    why_tag: str,
+    target_paths: list[str],
+    leased_paths: set[str],
+    builder_engine: str,
+    allow_protected: bool,
+    deep_llm_grill: bool,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Run SpaceX Step 1 Pre-Build Input Grill before touching a worktree or builder."""
+    gmod = _load_grill_module()
+    if gmod is None:
+        return True, task_prompt, {"verdict": "APPROVED", "griller": "none"}
+
+    det = gmod.deterministic_input_grill(
+        title=title,
+        prompt=task_prompt,
+        target_paths=target_paths,
+        leased_paths=leased_paths,
+        allow_protected=allow_protected,
+        allow_ui_review=allow_protected,
+    )
+    if det is not None:
+        gmod.append_grill_ledger({
+            "ts": utc_now(),
+            "mode": "pipeline-pre-det",
+            "title": title[:110],
+            "verdict": det["verdict"],
+            "score": det["score"],
+            "griller": "deterministic-spacex-gate",
+            "critique": det["critique"][:240],
+        })
+        return False, task_prompt, det
+
+    if not deep_llm_grill:
+        return True, task_prompt, {"verdict": "APPROVED", "griller": "deterministic-spacex-gate"}
+
+    res = gmod.grill_task_or_prompt(
+        mode="task",
+        title=title,
+        prompt=task_prompt,
+        why_tag=why_tag,
+        target_paths=target_paths,
+        leased_paths=leased_paths,
+        against_engine=builder_engine,
+        allow_protected=allow_protected,
+        allow_ui_review=allow_protected,
+    )
+    if res.get("verdict") == "REJECT":
+        return False, task_prompt, res
+
+    upgraded = str(res.get("bedrock_prompt") or task_prompt).strip() or task_prompt
+    extras: list[str] = []
+    if res.get("deletion_targets"):
+        extras.append("First-Principles Deletion Targets (SpaceX Step 2):\n" + "\n".join(f"- {d}" for d in res["deletion_targets"]))
+    if res.get("edge_cases"):
+        extras.append("Mandatory 4K / Studio Failure Modes to Guard:\n" + "\n".join(f"- {e}" for e in res["edge_cases"]))
+    if extras:
+        upgraded = upgraded + "\n\n" + "\n\n".join(extras)
+    return True, upgraded, res
+
+
+def write_worker_stage(slug: str, step_num: int, step_name: str, detail: str = "") -> None:
+    """Write real-time worker stage telemetry so jatin-watch & jatin-map show transparent live progress."""
+    try:
+        runs = get_runs_dir()
+        runs.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "slug": slug,
+            "step_num": step_num,
+            "step_name": step_name,
+            "detail": detail.replace("\u2014", "-")[:180],
+            "ts": time.time(),
+            "updated_at": utc_now(),
+        }
+        tmp = runs / f".stage-{slug}.json.tmp"
+        dst = runs / f".stage-{slug}.json"
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(dst)
+    except OSError:
+        pass
+
+
+def clear_worker_stage(slug: str) -> None:
+    try:
+        (get_runs_dir() / f".stage-{slug}.json").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def run_pipeline(
+    *,
+    slug: str,
+    title: str,
+    task_prompt: str,
+    why_tag: str = "WHY-1",
+    builder_req: str = "auto",
+    pr_num: int | None = None,
+    rebase_first: bool = False,
+    draft: bool = False,
+    review_teammate: bool = False,
+    dry_run: bool = False,
+    max_rounds: int = 3,
+    pre_grill: bool = False,
+    target_paths: list[str] | None = None,
+) -> int:
+    t0 = time.time()
+    repo = get_repo()
+    wt_root = get_wt_root()
+    agent_id = f"pipeline:{slug}"
+
+    builder_cfg = choose_engine(builder_req, kind="hard")
+    verifier_cfg = choose_engine("auto", kind="verify", built_by=builder_cfg["engine"])
+    cross_engine = builder_cfg["engine"] != verifier_cfg["engine"]
+
+    if dry_run:
+        print(json.dumps({
+            "dry_run": True,
+            "slug": slug,
+            "title": clean_pr_title(title, why_tag),
+            "pr_num": pr_num,
+            "builder": builder_cfg,
+            "verifier": verifier_cfg,
+            "cross_engine": cross_engine,
+        }, indent=2))
+        return 0
+
+    _, leases = fetch_active_leases()
+    leased = foreign_leased_paths(leases)
+
+    if pr_num is None:
+        write_worker_stage(slug, 1, "Grilling Idea", "SpaceX first-principles check & injecting rules")
+        ok_grill, grilled_prompt, grill_res = run_pre_build_grill(
+            title=title,
+            task_prompt=task_prompt,
+            why_tag=why_tag,
+            target_paths=list(target_paths or []),
+            leased_paths=leased,
+            builder_engine=builder_cfg["engine"],
+            allow_protected=review_teammate,
+            deep_llm_grill=pre_grill and (os.environ.get("JATIN_SKIP_PRE_GRILL") != "1"),
+        )
+        if not ok_grill:
+            reason = str(grill_res.get("critique") or "Rejected by SpaceX Pre-Build First-Principles Griller")
+            append_metric({
+                "ts": utc_now(),
+                "slug": slug,
+                "pr_num": None,
+                "status": "REJECTED_PRE_GRILL",
+                "rounds": 0,
+                "elapsed_s": round(time.time() - t0, 1),
+                "builder": f"{builder_cfg['engine']}:{builder_cfg['model']}",
+                "verifier": str(grill_res.get("griller") or "jatin-grill"),
+                "cross_engine": True,
+                "reason": reason[:300],
+            })
+            notify_talk(agent_id, "grill_reject", f"Pre-build Griller REJECTED {slug}: {reason[:180]}")
+            clear_worker_stage(slug)
+            print(f"Pre-build SpaceX Griller REJECTED {slug}: {reason}", file=sys.stderr)
+            return 1
+        task_prompt = grilled_prompt
+
+    if pr_num is not None:
+        ok_wt, wt, branch, pr_title_or_err = prepare_worktree_pr(repo, wt_root, pr_num)
+        if not ok_wt:
+            notify_talk(agent_id, "error", f"Could not check out PR #{pr_num}: {pr_title_or_err}")
+            print(f"Error: {pr_title_or_err}", file=sys.stderr)
+            return 1
+        title = title or pr_title_or_err
+    else:
+        ok_wt, wt, branch, wt_err = prepare_worktree_new(repo, wt_root, slug)
+        if not ok_wt:
+            notify_talk(agent_id, "error", f"Worktree setup failed for {slug}: {wt_err}")
+            print(f"Error: {wt_err}", file=sys.stderr)
+            return 1
+
+    notify_talk(
+        agent_id,
+        "start",
+        f"Started {slug} (builder={builder_cfg['engine']}/{builder_cfg['model']}, verifier={verifier_cfg['engine']}/{verifier_cfg['model']})",
+    )
+
+    rebased = False
+    if rebase_first:
+        rc_rb, out_rb, err_rb = run_cmd(["git", "rebase", "origin/main"], cwd=wt, timeout=60.0)
+        if rc_rb == 0:
+            rebased = True
+        else:
+            run_cmd(["git", "rebase", "--abort"], cwd=wt, timeout=15.0)
+            task_prompt = (
+                f"Git rebase onto origin/main hit conflicts:\n{(out_rb + '\n' + err_rb).strip()[-800:]}\n\n"
+                f"Merge origin/main cleanly or re-apply this PR's minimal fix on top of latest origin/main:\n{task_prompt}"
+            )
+
+    repair_feedback = ""
+    final_verdict: dict[str, Any] | None = None
+    gate_receipts: dict[str, Any] = {}
+    rounds_used = 0
+
+    for round_idx in range(1, max_rounds + 1):
+        rounds_used = round_idx
+        _, leases = fetch_active_leases()
+        leased = foreign_leased_paths(leases)
+
+        # Skip builder on round 1 ONLY if pure clean rebase already solved rebase_conflict
+        if not (round_idx == 1 and rebased and not task_prompt.strip()):
+            write_worker_stage(slug, 2, f"Writing Code (R{round_idx})", f"{builder_cfg['engine']}/{builder_cfg['model']} editing sandbox")
+            b_prompt = build_builder_prompt(
+                title=title,
+                task_prompt=task_prompt,
+                why_tag=why_tag,
+                leased_paths=leased,
+                repair_feedback=repair_feedback,
+                allow_protected=review_teammate,
+            )
+            rc_b, out_b = invoke_ai(
+                engine=builder_cfg["engine"],
+                profile=builder_cfg["profile"],
+                model=builder_cfg["model"],
+                effort=builder_cfg["effort"],
+                prompt=b_prompt,
+                cwd=wt,
+                read_only=False,
+                timeout=480.0,
+            )
+            if rc_b != 0:
+                repair_feedback = f"Builder exited with rc={rc_b}: {out_b[-600:]}"
+                continue
+
+        # Refresh leases and run deterministic gates
+        write_worker_stage(slug, 3, "Testing & 1-In-1-Out", "Running SpaceX bloat guard, fast_lint & unit tests")
+        _, leases = fetch_active_leases()
+        leased = foreign_leased_paths(leases)
+        gates_ok, gate_errs, gate_receipts = run_deterministic_gates(
+            wt,
+            leased_paths=leased,
+            allow_protected=review_teammate,
+            title=clean_pr_title(title, why_tag) if title else "",
+        )
+        if not gates_ok:
+            repair_feedback = "Deterministic local gate failures:\n" + "\n".join(f"- {e}" for e in gate_errs)
+            notify_talk(agent_id, "gate_retry", f"Round {round_idx} gate failed ({len(gate_errs)} issue(s)); auto-repairing")
+            continue
+
+        # Run cross-engine adversarial verifier (author != verifier)
+        write_worker_stage(slug, 4, "Rival AI Bug Hunt", f"{verifier_cfg['engine']}/{verifier_cfg['model']} checking diff")
+        diff_text = get_verifier_diff(wt)
+        changed = gate_receipts.get("changed_files") or detect_changed_files(wt)
+        v_prompt = build_verifier_prompt(
+            title=title,
+            why_tag=why_tag,
+            changed_files=changed,
+            diff_text=diff_text,
+            gate_receipts=gate_receipts,
+            task_prompt=task_prompt,
+        )
+        rc_v, out_v = invoke_ai(
+            engine=verifier_cfg["engine"],
+            profile=verifier_cfg["profile"],
+            model=verifier_cfg["model"],
+            effort=verifier_cfg["effort"],
+            prompt=v_prompt,
+            cwd=wt,
+            read_only=True,
+            timeout=300.0,
+        )
+        parsed = parse_verifier_json(out_v) if rc_v == 0 else None
+        if (
+            parsed
+            and parsed["verdict"] == "PASS"
+            and parsed["p0_count"] == 0
+            and parsed["p1_count"] == 0
+            and parsed.get("root_cause_verified", True)
+        ):
+            final_verdict = parsed
+            break
+
+        if parsed:
+            issues_str = "; ".join(parsed.get("issues") or [parsed.get("summary") or "Verifier rejected diff"])
+            repair_feedback = (
+                f"Independent verifier ({verifier_cfg['engine']}) returned FAIL "
+                f"(p0={parsed['p0_count']}, p1={parsed['p1_count']}): {issues_str}"
+            )
+        else:
+            repair_feedback = f"Verifier returned malformed/failed output (rc={rc_v}): {out_v[-500:]}"
+        notify_talk(agent_id, "verify_retry", f"Round {round_idx} verifier FAIL; auto-fixing")
+
+    elapsed_s = round(time.time() - t0, 1)
+    if final_verdict is None:
+        append_metric({
+            "ts": utc_now(),
+            "slug": slug,
+            "pr_num": pr_num,
+            "status": "FAILED_VERIFY",
+            "rounds": rounds_used,
+            "elapsed_s": elapsed_s,
+            "builder": f"{builder_cfg['engine']}:{builder_cfg['model']}",
+            "verifier": f"{verifier_cfg['engine']}:{verifier_cfg['model']}",
+            "cross_engine": cross_engine,
+            "reason": repair_feedback[:300],
+        })
+        notify_talk(agent_id, "error", f"Failed closed after {rounds_used} round(s): {repair_feedback[:180]}")
+        print(f"Pipeline failed closed for {slug}: {repair_feedback}", file=sys.stderr)
+        return 1
+
+    changed = gate_receipts.get("changed_files") or detect_changed_files(wt)
+    adds, dels = diff_loc_delta(wt)
+    pr_title = clean_pr_title(final_verdict.get("pr_title") or title, final_verdict.get("why_tag") or why_tag)
+
+    write_worker_stage(slug, 5, "Shipping PR", f"Pushing +{adds}/-{dels} LOC & arming GitHub checks")
+    ok_push, sha_or_err = commit_and_push(wt, branch=branch, commit_msg=pr_title, force_with_lease=rebased)
+    if not ok_push:
+        append_metric({
+            "ts": utc_now(),
+            "slug": slug,
+            "pr_num": pr_num,
+            "status": "FAILED_PUSH",
+            "rounds": rounds_used,
+            "elapsed_s": elapsed_s,
+            "reason": sha_or_err[:300],
+        })
+        notify_talk(agent_id, "error", f"Push failed for {slug}: {sha_or_err[:180]}")
+        print(f"Error pushing {slug}: {sha_or_err}", file=sys.stderr)
+        return 1
+
+    builder_label = f"{builder_cfg['engine']}/{builder_cfg['model']}"
+    verifier_label = f"{verifier_cfg['engine']}/{verifier_cfg['model']}"
+    needs_review, review_reason = evaluate_teammate_review_need(changed, final_verdict, force_review=review_teammate)
+    ok_pr, pr_url_or_err = open_or_update_pr(
+        wt,
+        branch=branch,
+        title=pr_title,
+        why_tag=final_verdict.get("why_tag") or why_tag,
+        summary=final_verdict.get("summary") or title,
+        changed_files=changed,
+        adds=adds,
+        dels=dels,
+        builder_label=builder_label,
+        verifier_label=verifier_label,
+        gate_receipts=gate_receipts,
+        pr_num=pr_num,
+        draft=draft,
+        review_reason=review_reason if needs_review else "",
+    )
+    status = "PR_UPDATED" if (pr_num and ok_pr) else ("PR_OPENED" if ok_pr else "PR_FAILED")
+    resolved_pr_num = extract_pr_number(pr_url_or_err, pr_num) if ok_pr else pr_num
+    auto_merge_enabled = False
+    reviewer_tagged = False
+    if ok_pr and resolved_pr_num is not None:
+        if needs_review:
+            reviewer_tagged, _ = request_teammate_review(wt, resolved_pr_num)
+        elif not draft:
+            auto_merge_enabled, am_msg = enable_auto_merge(wt, resolved_pr_num)
+            if not auto_merge_enabled:
+                print(f"Warning: auto-merge not armed for PR #{resolved_pr_num}: {am_msg[:200]}", file=sys.stderr)
+    append_metric({
+        "ts": utc_now(),
+        "slug": slug,
+        "pr_num": resolved_pr_num,
+        "pr_url": pr_url_or_err if ok_pr else "",
+        "sha": sha_or_err,
+        "status": status,
+        "auto_merge_enabled": auto_merge_enabled,
+        "needs_teammate_review": needs_review,
+        "reviewer_tagged": reviewer_tagged,
+        "rounds": rounds_used,
+        "elapsed_s": elapsed_s,
+        "adds": adds,
+        "dels": dels,
+        "net_loc": adds - dels,
+        "builder": builder_label,
+        "verifier": verifier_label,
+        "cross_engine": cross_engine,
+    })
+
+    clear_worker_stage(slug)
+    if ok_pr:
+        v_mode = "cross-engine verify PASS" if cross_engine else "independent verify PASS"
+        if needs_review:
+            am_tag = f", NEEDS @TeammateBalbin REVIEW ({review_reason})"
+            bridge_msg = (
+                f"[NEEDS @TeammateBalbin REVIEW | Jatin Factory {status}] {pr_title} "
+                f"({sha_or_err}, +{adds}/-{dels} LOC, {v_mode} {builder_label}->{verifier_label}{am_tag}) {pr_url_or_err}"
+            )
+            notify_talk(agent_id, "done", bridge_msg, bridge_to="coordinator")
+            notify_talk(agent_id, "review", bridge_msg, bridge_to="quality")
+        else:
+            am_tag = ", auto-merge armed" if auto_merge_enabled else ""
+            bridge_msg = (
+                f"[Jatin Factory {status}] {pr_title} ({sha_or_err}, +{adds}/-{dels} LOC, "
+                f"{v_mode} {builder_label}->{verifier_label}{am_tag}) {pr_url_or_err}"
+            )
+            notify_talk(agent_id, "done", bridge_msg, bridge_to="coordinator")
+        print(bridge_msg)
+        return 0
+
+    notify_talk(agent_id, "error", f"PR creation/update failed after push ({sha_or_err}): {pr_url_or_err[:180]}")
+    print(f"Error opening/updating PR: {pr_url_or_err}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin SpaceX cross-engine build -> verify -> PR pipeline.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_run = sub.add_parser("run", help="Build, cross-engine verify, and open a clean SpaceX PR")
+    p_run.add_argument("--slug", required=True, help="Short branch/worktree slug")
+    p_run.add_argument("--title", required=True, help="PR title (WHY-1/2/3 auto-ensured)")
+    p_run.add_argument("--prompt", required=True, help="Builder prompt")
+    p_run.add_argument("--why", default="WHY-1", choices=("WHY-1", "WHY-2", "WHY-3"))
+    p_run.add_argument("--builder", default="auto", choices=("auto", "claude", "agy"))
+    p_run.add_argument("--draft", action="store_true")
+    p_run.add_argument("--review-teammate", action="store_true", help="Hold auto-merge, tag @TeammateBalbin as reviewer, and alert his fleet")
+    p_run.add_argument("--grill", action="store_true", help="Run rival max-reasoning SpaceX Pre-Build Input Griller before building")
+    p_run.add_argument("--target-paths", default="", help="Optional comma-separated target repo paths for Pre-Build Griller")
+    p_run.add_argument("--max-rounds", type=int, default=3)
+    p_run.add_argument("--dry-run", action="store_true")
+
+    p_fix = sub.add_parser("fix-pr", help="Reactive PR shepherd repair (quality FAIL, red CI, or rebase conflict)")
+    p_fix.add_argument("--pr", type=int, required=True)
+    p_fix.add_argument("--reason", required=True, choices=("quality_fail", "ci_fail", "rebase_conflict"))
+    p_fix.add_argument("--details", default="")
+    p_fix.add_argument("--builder", default="auto", choices=("auto", "claude", "agy"))
+    p_fix.add_argument("--max-rounds", type=int, default=3)
+    p_fix.add_argument("--dry-run", action="store_true")
+
+    p_ver = sub.add_parser("verify", help="Run standalone cross-engine adversarial verification on a worktree")
+    p_ver.add_argument("--worktree", required=True)
+    p_ver.add_argument("--built-by", default="claude", choices=("claude", "agy"))
+    p_ver.add_argument("--base", default="origin/main")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "run":
+        tpaths = [x.strip() for x in args.target_paths.split(",") if x.strip()]
+        return run_pipeline(
+            slug=sanitize_slug(args.slug),
+            title=args.title,
+            task_prompt=args.prompt,
+            why_tag=args.why,
+            builder_req=args.builder,
+            draft=args.draft,
+            review_teammate=args.review_teammate,
+            dry_run=args.dry_run,
+            max_rounds=max(1, min(args.max_rounds, 3)),
+            pre_grill=args.grill,
+            target_paths=tpaths,
+        )
+
+    if args.cmd == "fix-pr":
+        reason_prompt = {
+            "quality_fail": f"Teammate's independent quality verifier flagged issues on PR #{args.pr}. Fix every issue cleanly without adding bloat:\n{args.details}",
+            "ci_fail": f"CI check failed on PR #{args.pr}. Diagnose and fix the exact root cause cleanly:\n{args.details}",
+            "rebase_conflict": f"Rebase PR #{args.pr} cleanly onto fresh origin/main without losing its fix:\n{args.details}",
+        }[args.reason]
+        return run_pipeline(
+            slug=f"fix-pr-{args.pr}",
+            title="",
+            task_prompt=reason_prompt,
+            why_tag="WHY-1",
+            builder_req=args.builder,
+            pr_num=args.pr,
+            rebase_first=(args.reason == "rebase_conflict"),
+            dry_run=args.dry_run,
+            max_rounds=max(1, min(args.max_rounds, 3)),
+        )
+
+    wt = Path(args.worktree).resolve()
+    _, leases = fetch_active_leases()
+    leased = foreign_leased_paths(leases)
+    ok, errs, receipts = run_deterministic_gates(wt, base_ref=args.base, leased_paths=leased)
+    if not ok:
+        print(json.dumps({"verdict": "FAIL", "stage": "deterministic_gates", "errors": errs}, indent=2))
+        return 1
+    v_cfg = choose_engine("auto", kind="verify", built_by=args.built_by)
+    diff_text = get_full_diff(wt, base_ref=args.base)
+    vp = build_verifier_prompt(
+        title=wt.name,
+        why_tag="WHY-1",
+        changed_files=receipts.get("changed_files") or [],
+        diff_text=diff_text,
+        gate_receipts=receipts,
+    )
+    rc, out = invoke_ai(
+        engine=v_cfg["engine"],
+        profile=v_cfg["profile"],
+        model=v_cfg["model"],
+        effort=v_cfg["effort"],
+        prompt=vp,
+        cwd=wt,
+        read_only=True,
+        timeout=300.0,
+    )
+    parsed = parse_verifier_json(out) if rc == 0 else None
+    print(json.dumps({"verifier": v_cfg, "result": parsed or {"verdict": "FAIL", "raw": out[-500:]}}, indent=2))
+    return 0 if (parsed and parsed["verdict"] == "PASS" and parsed["p0_count"] == 0 and parsed["p1_count"] == 0) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

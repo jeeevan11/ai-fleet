@@ -1,0 +1,1977 @@
+#!/usr/bin/env python3
+"""Jatin Complete Interactive Mission-Control Cockpit (`jatin-watch`).
+
+Responsive across compact MacBook SSH windows (`80x24`) and fullscreen displays (`120x40+`):
+- 5 instant interactive views (`[1]`..`[5]`, `Tab`, or `Left`/`Right` arrows):
+  1: Overview      (All 4 fuel tanks, active GUI, 24h score, Teammate radar, bus, chats, Top 3 moves)
+  2: Factory/PRs   (50/50 Claude+Gemini builder state, active workers, open PRs, merged PR ledger)
+  3: Bus/Chats     (Teammate <5s SSE walkie-talkie, foreign file locks, cross-chat & jatin-talk feed)
+  4: Teammate/Plan   (2-12h trajectory forecast, 4K contract lock, pinned Founder laws, SpaceX X-Ray)
+  5: VM/Health     (CPU/RAM/Disk bars, lid-close Linger, AWS IAM, daemon PIDs, tmux, golden vault)
+- Live 1-key controls right inside the Cockpit:
+  [p] Pause/Resume Factory   [b] Cycle Builder (auto 50/50 -> claude -> agy)
+  [u] Run jatin-up Self-Heal [r] Force Refresh   [Up/Down or j/k] Scroll   [q] Quit
+- Zero-drop hot-reload: automatically exec-reloads itself whenever `/home/ubuntu/bin/jatin-watch` updates.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import tty
+from pathlib import Path
+from typing import Any
+
+from rich import box
+from rich.console import Console, Group, RenderableType
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+BIN_DIR = Path("/home/ubuntu/bin")
+RUNS_DIR = Path("/home/ubuntu/jatin-runs")
+BUS_LOG = Path("/home/ubuntu/.claude/coordination/fleet/bus-events.jsonl")
+REPO_DIR = Path("/home/ubuntu/github-repos/your-repo")
+
+TABS = [
+    (1, "Home"),
+    (2, "PRs"),
+    (3, "Bus"),
+    (4, "Plan"),
+    (5, "VM"),
+    (6, "Map"),
+]
+
+
+def _clean(val: Any, limit: int = 200) -> str:
+    s = " ".join(str(val or "").replace("\u2014", "-").split())
+    return s if len(s) <= limit else (s[: max(1, limit - 3)] + "...")
+
+
+def _bar(pct: float | None, width: int = 8) -> Text:
+    if pct is None:
+        t = Text()
+        t.append("━" * width, style="bold green")
+        t.append(" LIVE", style="bold green")
+        return t
+    clamped = max(0.0, min(100.0, float(pct)))
+    filled = max(0, min(width, round((clamped / 100.0) * width)))
+    empty = width - filled
+    color = "green" if clamped >= 50 else ("yellow" if clamped >= 25 else "red")
+    t = Text()
+    t.append("━" * filled, style=f"bold {color}")
+    t.append("─" * empty, style="dim")
+    t.append(f" {int(round(clamped)):>3d}%", style=f"bold {color}")
+    return t
+
+
+def _usage_bar(pct: float, width: int = 12, label: str = "") -> Text:
+    clamped = max(0.0, min(100.0, float(pct)))
+    filled = max(0, min(width, round((clamped / 100.0) * width)))
+    empty = width - filled
+    color = "green" if clamped < 70 else ("yellow" if clamped < 88 else "red")
+    t = Text()
+    t.append("━" * filled, style=f"bold {color}")
+    t.append("─" * empty, style="dim")
+    t.append(f" {clamped:4.1f}%", style=f"bold {color}")
+    if label:
+        t.append(f"  {label}", style="dim")
+    return t
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return default
+
+
+def _read_jsonl_tail(path: Path, limit: int = 15) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        sz = path.stat().st_size
+        with open(path, "rb") as fh:
+            if sz > 65536:
+                fh.seek(sz - 65536)
+                fh.readline()
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+        out: list[dict[str, Any]] = []
+        for ln in lines[-limit * 2 :]:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                d = json.loads(ln)
+                if isinstance(d, dict):
+                    out.append(d)
+            except ValueError:
+                continue
+        return out[-limit:]
+    except OSError:
+        return []
+
+
+def _collect_vm_health(prev_slow: dict[str, Any]) -> dict[str, Any]:
+    cores = os.cpu_count() or 1
+    try:
+        load1, load5, _ = os.getloadavg()
+    except OSError:
+        load1, load5 = 0.0, 0.0
+    cpu_pct = min(100.0, (load1 / max(1, cores)) * 100.0)
+
+    mem_total_kb = 0
+    mem_avail_kb = 0
+    try:
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MemTotal:"):
+                mem_total_kb = int(ln.split()[1])
+            elif ln.startswith("MemAvailable:"):
+                mem_avail_kb = int(ln.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    mem_used_gb = max(0.0, (mem_total_kb - mem_avail_kb) / (1024 * 1024))
+    mem_total_gb = max(0.1, mem_total_kb / (1024 * 1024))
+    mem_pct = (mem_used_gb / mem_total_gb) * 100.0 if mem_total_kb else 0.0
+
+    try:
+        du = shutil.disk_usage("/")
+        disk_used_gb = du.used / (1024**3)
+        disk_total_gb = max(0.1, du.total / (1024**3))
+        disk_free_gb = du.free / (1024**3)
+        disk_pct = (du.used / du.total) * 100.0
+    except OSError:
+        disk_used_gb, disk_total_gb, disk_free_gb, disk_pct = 0.0, 1.0, 0.0, 0.0
+
+    now = time.time()
+    slow = dict(prev_slow)
+    if now - float(slow.get("ts") or 0.0) > 25.0:
+        linger = "YES"
+        try:
+            p_l = subprocess.run(
+                ["loginctl", "show-user", "ubuntu", "-p", "Linger"],
+                capture_output=True, text=True, timeout=3.0, check=False,
+            )
+            if "Linger=no" in (p_l.stdout or ""):
+                linger = "NO"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        tmux_wins = "not running"
+        try:
+            p_t = subprocess.run(
+                ["tmux", "list-windows", "-t", "=jatin-fleet", "-F", "#I:#W"],
+                capture_output=True, text=True, timeout=3.0, check=False,
+            )
+            if p_t.returncode == 0 and p_t.stdout.strip():
+                tmux_wins = ", ".join(x.strip() for x in p_t.stdout.splitlines() if x.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        aws_role = "EXPIRED"
+        try:
+            p_a = subprocess.run(
+                ["aws", "sts", "get-caller-identity", "--query", "Arn", "--output", "text"],
+                capture_output=True, text=True, timeout=4.0, check=False,
+            )
+            if p_a.returncode == 0 and "/" in (p_a.stdout or ""):
+                aws_role = f"LIVE ({p_a.stdout.strip().split('/')[-2]})"
+            elif p_a.returncode == 0:
+                aws_role = "LIVE"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        wt_count = 1
+        try:
+            p_w = subprocess.run(
+                ["git", "worktree", "list"],
+                cwd=str(REPO_DIR), capture_output=True, text=True, timeout=3.0, check=False,
+            )
+            if p_w.returncode == 0:
+                wt_count = len([x for x in p_w.stdout.splitlines() if x.strip()])
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        fac_pid = 0
+        lf = RUNS_DIR / ".factory.daemon.lock"
+        if lf.is_file():
+            try:
+                cand = int(lf.read_text(encoding="utf-8").strip().splitlines()[0])
+                if Path(f"/proc/{cand}").is_dir():
+                    fac_pid = cand
+            except (OSError, ValueError, IndexError):
+                pass
+
+        kit_count = len(list(Path("/home/ubuntu/.jatin-kit/bin").glob("jatin-*"))) if Path("/home/ubuntu/.jatin-kit/bin").is_dir() else 0
+        slow = {
+            "ts": now,
+            "linger": linger,
+            "tmux_wins": tmux_wins,
+            "aws_role": aws_role,
+            "wt_count": wt_count,
+            "factory_pid": fac_pid,
+            "kit_count": kit_count,
+        }
+
+    return {
+        "cores": cores,
+        "load1": load1,
+        "load5": load5,
+        "cpu_pct": cpu_pct,
+        "mem_used_gb": mem_used_gb,
+        "mem_total_gb": mem_total_gb,
+        "mem_pct": mem_pct,
+        "disk_used_gb": disk_used_gb,
+        "disk_total_gb": disk_total_gb,
+        "disk_free_gb": disk_free_gb,
+        "disk_pct": disk_pct,
+        **slow,
+    }
+
+
+def fetch_snapshot(prev_slow: dict[str, Any] | None = None) -> dict[str, Any]:
+    brain: dict[str, Any] = {}
+    try:
+        p_b = subprocess.run(
+            [sys.executable, str(BIN_DIR / "jatin-brain"), "brief", "--json"],
+            capture_output=True, text=True, timeout=8.0, check=False,
+        )
+        if p_b.returncode == 0 and p_b.stdout.strip():
+            brain = json.loads(p_b.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        brain = {}
+
+    busd: dict[str, Any] = {}
+    try:
+        p_d = subprocess.run(
+            [sys.executable, str(BIN_DIR / "jatin-bus-daemon"), "status", "--json"],
+            capture_output=True, text=True, timeout=4.0, check=False,
+        )
+        if p_d.returncode == 0 and p_d.stdout.strip():
+            busd = json.loads(p_d.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        busd = {}
+
+    talk_lines: list[str] = []
+    if (BIN_DIR / "jatin-talk").is_file():
+        try:
+            p_tk = subprocess.run(
+                [str(BIN_DIR / "jatin-talk"), "read", "--last", "6"],
+                capture_output=True, text=True, timeout=3.0, check=False,
+            )
+            if p_tk.returncode == 0:
+                talk_lines = [ln.strip() for ln in p_tk.stdout.splitlines() if ln.strip()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    quotas: dict[str, tuple[int | None, int | None]] = {}
+    for prof in ("personal", "seo", "spam365"):
+        qd = _read_json(RUNS_DIR / f".agy-quota-{prof}.json", {})
+        w = qd.get("weekly_pct") if isinstance(qd.get("weekly_pct"), int) else None
+        fh = qd.get("fiveh_pct") if isinstance(qd.get("fiveh_pct"), int) else None
+        quotas[prof] = (w, fh)
+
+    claude_quota = _read_json(RUNS_DIR / ".claude-quota-default.json", {})
+    if not isinstance(claude_quota, dict):
+        claude_quota = {}
+
+    queue = _read_json(RUNS_DIR / "factory-queue.json", [])
+    if not isinstance(queue, list):
+        queue = []
+    metrics = _read_jsonl_tail(RUNS_DIR / "factory-metrics.jsonl", limit=14)
+    bus_events = _read_jsonl_tail(BUS_LOG, limit=12)
+    grill_events = _read_jsonl_tail(RUNS_DIR / "grill-ledger.jsonl", limit=30)
+    rd_state = _read_json(RUNS_DIR / "rd-lab" / "rd-state.json", {})
+    xray = _read_json(RUNS_DIR / "spacex-xray.json", {})
+    vm = _collect_vm_health(prev_slow or {})
+
+    return {
+        "fetched_at": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        "brain": brain,
+        "busd": busd,
+        "claude_quota": claude_quota,
+        "quotas": quotas,
+        "queue": queue,
+        "metrics": list(reversed(metrics)),
+        "bus_events": list(reversed(bus_events)),
+        "grill_events": list(reversed(grill_events)),
+        "rd_state": rd_state if isinstance(rd_state, dict) else {},
+        "talk_lines": list(reversed(talk_lines)),
+        "xray": xray if isinstance(xray, dict) else {},
+        "vm": vm,
+    }
+
+
+class TelemetryStore:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = False
+        self._slow_cache: dict[str, Any] = {}
+        snap = fetch_snapshot(self._slow_cache)
+        self._slow_cache = snap["vm"]
+        self._snap = snap
+        self._toast = ""
+        self._toast_style = "bold black on green"
+        self._toast_until = 0.0
+
+    def get(self) -> tuple[dict[str, Any], str, str]:
+        with self._lock:
+            toast = self._toast if time.time() < self._toast_until else ""
+            return self._snap, toast, self._toast_style
+
+    def set_toast(self, msg: str, style: str = "bold black on green", duration: float = 5.5) -> None:
+        with self._lock:
+            self._toast = _clean(msg, 68)
+            self._toast_style = style
+            self._toast_until = time.time() + duration
+
+    def trigger_refresh(self) -> None:
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._stop = True
+        self._wake.set()
+
+    def loop(self) -> None:
+        while not self._stop:
+            self._wake.wait(timeout=3.0)
+            self._wake.clear()
+            if self._stop:
+                break
+            snap = fetch_snapshot(self._slow_cache)
+            with self._lock:
+                self._slow_cache = snap["vm"]
+                self._snap = snap
+
+
+def _build_header(snap: dict[str, Any], active_tab: int, width: int) -> Panel:
+    brain = snap["brain"]
+    fs = brain.get("factory_state") or {}
+    f_status = str(fs.get("status") or "PAUSED").upper()
+    b_mode = str(fs.get("builder_mode") or "auto").lower()
+    workers = fs.get("active_workers") or {}
+    leases = int(fs.get("leased_count") or 0)
+    busd = snap["busd"]
+    bus_live = bool(busd.get("running"))
+    bus_seq = busd.get("high_water") or (snap["bus_events"][0].get("id") if snap["bus_events"] else "?")
+    vm = snap["vm"]
+    aws_ok = str(vm.get("aws_role") or "").startswith("LIVE")
+
+    # Line 1: Atomic badges (zero trailing colored spaces, fits cleanly inside 80 cols)
+    strip = Text(no_wrap=True, overflow="ellipsis")
+    strip.append("● LIVE", style="bold black on green")
+    strip.append(" ")
+    if f_status == "RUNNING":
+        strip.append(f"FACTORY:RUN {len(workers)}/4", style="bold black on cyan")
+    else:
+        strip.append("FACTORY:STANDBY", style="bold black on yellow")
+    strip.append(" ")
+    mode_lbl = "50/50 AUTO" if b_mode == "auto" else f"BUILD:{b_mode.upper()}"
+    strip.append(mode_lbl, style="bold white on bright_black")
+    strip.append(" ")
+    strip.append(f"BUS:#{bus_seq}" if bus_live else "BUS:OFF", style="bold white on green" if bus_live else "bold white on red")
+    strip.append(" ")
+    strip.append("AWS:IAM" if aws_ok else "AWS:EXP", style="bold white on blue" if aws_ok else "bold white on red")
+    strip.append(" ")
+    strip.append(f"LOCKS:{leases}", style="bold white on magenta" if leases else "bold white on bright_black")
+    if width >= 96:
+        strip.append(" ")
+        strip.append(f"CPU {vm['cpu_pct']:.0f}% RAM {vm['mem_pct']:.0f}%", style="dim")
+
+    # Line 2: Active GUI + Standby GUI
+    ag = brain.get("active_gui") or {}
+    pg = ag.get("primary_gui") or {}
+    surfaces = ag.get("connected_surfaces") or []
+    surf_short = str(pg.get("surface") or "Unknown").replace(" (Remote SSH)", "")
+    gui_ln = Text(no_wrap=True, overflow="ellipsis")
+    gui_ln.append("GUI ", style="bold black on bright_cyan")
+    gui_ln.append(f" {surf_short} -> {pg.get('email', '')} ({pg.get('model', 'Auto')}, {pg.get('ago', 'now')})", style="bold cyan")
+    if len(surfaces) > 1:
+        stby = surfaces[1]
+        st_name = str(stby.get("surface") or "").replace(" (Remote SSH)", "").replace(" App", "")
+        gui_ln.append(f" | Stby: {st_name} ({stby.get('model', '')})", style="dim")
+
+    # Line 3: Interactive Tab Selector
+    tabs_ln = Text(no_wrap=True, overflow="ellipsis")
+    for idx, name in TABS:
+        if idx > 1:
+            tabs_ln.append(" ")
+        if idx == active_tab:
+            tabs_ln.append(f" {idx}:{name} ", style="bold black on bright_cyan")
+        else:
+            tabs_ln.append(f" {idx}:{name} ", style="bold white on bright_black")
+
+    return Panel(
+        Group(strip, gui_ln, tabs_ln),
+        title=f"[bold cyan]JATIN LIVE COCKPIT[/] [dim]({snap['fetched_at']})[/]",
+        border_style="cyan",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+
+
+def _build_footer(snap: dict[str, Any], toast: str, toast_style: str) -> Text:
+    fs = (snap["brain"].get("factory_state") or {})
+    f_status = str(fs.get("status") or "PAUSED").upper()
+    b_mode = str(fs.get("builder_mode") or "auto").lower()
+    p_verb = "Pause" if f_status == "RUNNING" else "Resume"
+
+    bar = Text(no_wrap=True, overflow="ellipsis")
+    if toast:
+        bar.append(f" {toast} ", style=toast_style)
+        bar.append(" ")
+    bar.append("[1-6/m]", style="bold cyan")
+    bar.append(" Map/View ")
+    bar.append("[p]", style="bold yellow")
+    bar.append(f" {p_verb} ")
+    bar.append("[b]", style="bold green")
+    bar.append(f" Mode({b_mode}) ")
+    bar.append("[u]", style="bold magenta")
+    bar.append(" Heal ")
+    bar.append("[r]", style="bold cyan")
+    bar.append(" Sync ")
+    bar.append("[q]", style="bold red")
+    bar.append(" Quit")
+    return bar
+
+
+def _fuel_table(snap: dict[str, Any], compact: bool) -> Table:
+    brain = snap["brain"]
+    ag = brain.get("active_gui") or {}
+    pg = ag.get("primary_gui") or {}
+    surfaces = ag.get("connected_surfaces") or []
+    pg_eng = str(pg.get("engine") or "").lower()
+    pg_prof = str(pg.get("profile") or "")
+    stby_set = {(str(s.get("engine") or "").lower(), str(s.get("profile") or "")) for s in surfaces[1:]}
+
+    bar_w = 8 if compact else 11
+    tbl = Table(box=None if compact else box.SIMPLE_HEAD, expand=True, show_edge=False, pad_edge=False, padding=(0, 1))
+    tbl.add_column("Account", no_wrap=True, overflow="ellipsis")
+    tbl.add_column("Role", style="cyan", no_wrap=True)
+    tbl.add_column("Weekly Fuel", no_wrap=True)
+    tbl.add_column("5h/Fab" if compact else "5h / Fable", justify="right", no_wrap=True)
+
+    cq = snap.get("claude_quota") if isinstance(snap.get("claude_quota"), dict) else {}
+    cw = cq.get("weekly_pct") if isinstance(cq.get("weekly_pct"), int) else None
+    cfh = cq.get("fiveh_pct") if isinstance(cq.get("fiveh_pct"), int) else None
+    cfab = cq.get("fable_pct") if isinstance(cq.get("fable_pct"), int) else None
+    c_lbl = Text("Claude Ultra" if compact else "Claude Ultra (max_20x)", style="bold")
+    if pg_eng == "claude":
+        c_lbl.append(" [GUI]", style="bold bright_cyan")
+    elif ("claude", "default") in stby_set:
+        c_lbl.append(" [Stby]", style="dim")
+    c_role = "Build+Verify" if ((cw is None or cw >= 15) and (cfh is None or cfh >= 15)) else "Reserve <15%"
+    if isinstance(cfh, int):
+        c_burst = Text(f"{cfh}%", style="green" if cfh >= 40 else "yellow")
+    elif isinstance(cfab, int):
+        c_burst = Text(f"F:{cfab}%", style="green" if cfab >= 40 else "yellow")
+    else:
+        c_burst = Text("LIVE", style="bold green")
+    tbl.add_row(c_lbl, c_role, _bar(cw, width=bar_w), c_burst)
+
+    names = {
+        "personal": "Gemini personal" if compact else "Gemini personal (account1)",
+        "seo": "Gemini seo" if compact else "Gemini seo (account2)",
+        "spam365": "Gemini spam365" if compact else "Gemini spam365 (account3)",
+    }
+    for prof in ("personal", "seo", "spam365"):
+        w, fh = snap["quotas"].get(prof, (None, None))
+        g_lbl = Text(names[prof], style="bold")
+        if pg_eng == "agy" and pg_prof == prof:
+            g_lbl.append(" [GUI]", style="bold bright_cyan")
+        elif prof == "seo" and pg_eng == "agy" and pg_prof != "seo" and (w or 100) >= 25:
+            g_lbl.append(" [#1]", style="bold green")
+        role = "Build+Verify" if ((w or 100) >= 25 and (fh or 100) >= 25) else "Reserve <25%"
+        fh_txt = Text(f"{fh}%" if isinstance(fh, int) else "LIVE", style="green" if (fh or 100) >= 40 else "yellow")
+        tbl.add_row(g_lbl, role, _bar(w if isinstance(w, int) else 100, width=bar_w), fh_txt)
+    return tbl
+
+
+def _render_tab_overview(snap: dict[str, Any], width: int, avail_rows: int) -> RenderableType:
+    brain = snap["brain"]
+    fs = brain.get("factory_state") or {}
+    sp = fs.get("speedometer_24h") or {}
+    jsp = sp.get("jatin") or {}
+    asp = sp.get("teammate") or {}
+    b_mode = str(fs.get("builder_mode") or "auto")
+    fc = brain.get("forecast") or {}
+    suggestions = brain.get("suggestions") or []
+    chats = brain.get("recent_chats") or []
+    bus_ev = snap["bus_events"]
+
+    # Wide panoramic layout (>=115 cols and >=31 total rows)
+    if width >= 115 and avail_rows >= 25:
+        fuel_panel = Panel(_fuel_table(snap, compact=(width < 155)), title="[bold green]4-Account AI Fuel & Roles[/]", border_style="green", box=box.ROUNDED)
+
+        score_tbl = Table(box=box.SIMPLE_HEAD, expand=True, show_edge=False, pad_edge=False)
+        score_tbl.add_column("Co-Founder", style="bold")
+        score_tbl.add_column("24h Merged", justify="right")
+        score_tbl.add_column("Median", justify="right")
+        score_tbl.add_column("Net LOC", justify="right")
+        score_tbl.add_row("Jatin Fleet", f"[bold green]{jsp.get('merged_24h', 0)} PRs[/]", f"{jsp.get('median_min', '?')}m", f"{int(jsp.get('net_loc') or 0):+d}")
+        score_tbl.add_row("Teammate Fleet", f"[bold cyan]{asp.get('merged_24h', 0)} PRs[/]", f"{asp.get('median_min', '?')}m", f"{int(asp.get('net_loc') or 0):+d}")
+        prs_line = ", ".join(
+            f"#{p.get('pr_num') or str(p.get('pr_url', '')).rsplit('/', 1)[-1]} {p.get('slug')} ({int(p.get('net_loc') or 0):+d}L)"
+            for p in snap["metrics"][:2] if p.get("status") == "PR_OPENED"
+        ) or "None yet"
+        foot = Text.from_markup(
+            f"\n[bold]Builders:[/] [cyan]{b_mode}[/] (50/50 Claude + Gemini, GUI cushioned) | [bold]Queue:[/] {len(snap['queue'])}\n"
+            f"[bold]Latest PRs:[/] [dim]{_clean(prs_line, 74)}[/]"
+        )
+        score_panel = Panel(Group(score_tbl, foot), title="[bold cyan]24h Scoreboard & Factory[/]", border_style="cyan", box=box.ROUNDED)
+
+        fc_tbl = Table.grid(padding=(0, 2))
+        fc_tbl.add_column(style="bold magenta", no_wrap=True)
+        fc_tbl.add_column()
+        fc_tbl.add_row("Teammate Phase:", _clean(fc.get("teammate_phase") or "Unknown", width - 26))
+        if fc.get("announced_roadmap"):
+            fc_tbl.add_row("Next GPU Wave:", _clean(fc.get("announced_roadmap"), width - 26))
+        fc_tbl.add_row("Stay Clear Of:", _clean(fc.get("hot_collision_summary"), width - 26))
+        fc_tbl.add_row("Intercept Move:", _clean(fc.get("intercept_strategy"), width - 26))
+        fc_panel = Panel(fc_tbl, title="[bold magenta]Teammate Trajectory Forecast (Next 2-12h)[/]", border_style="magenta", box=box.ROUNDED)
+
+        chat_tbl = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 1))
+        chat_tbl.add_column("When", style="cyan", no_wrap=True)
+        chat_tbl.add_column("Who", style="bold", no_wrap=True)
+        chat_tbl.add_column("Summary", ratio=1, no_wrap=True, overflow="ellipsis")
+        for c in chats[:3]:
+            tag = "[bold green]LIVE[/]" if c.get("active_now") else str(c.get("ago") or "")
+            chat_tbl.add_row(tag, str(c.get("engine") or ""), _clean(c.get("user_text"), 180))
+        if bus_ev:
+            b0 = bus_ev[0]
+            chat_tbl.add_row(f"[yellow]Bus#{b0.get('id')}[/]", f"{b0.get('sender')}->{b0.get('recipient')}", _clean(b0.get("body"), 180))
+        chat_panel = Panel(chat_tbl, title="[bold yellow]Cross-Chat & Bus Radar[/]", border_style="yellow", box=box.ROUNDED)
+
+        mv = Text()
+        for i, s in enumerate(suggestions[:3], 1):
+            if i > 1:
+                mv.append("\n")
+            mv.append(f" {i} ", style="bold black on green")
+            mv.append(f" {_clean(s, (width // 2) - 10)}")
+        moves_panel = Panel(mv, title="[bold green]Top 3 Next Moves (Build & Sell Today)[/]", border_style="green", box=box.ROUNDED)
+
+        top_row = Table.grid(expand=True, padding=(0, 1))
+        top_row.add_column(ratio=1)
+        top_row.add_column(ratio=1)
+        top_row.add_row(fuel_panel, score_panel)
+
+        bot_row = Table.grid(expand=True, padding=(0, 1))
+        bot_row.add_column(ratio=1)
+        bot_row.add_column(ratio=1)
+        bot_row.add_row(chat_panel, moves_panel)
+
+        return Group(top_row, fc_panel, bot_row)
+
+    # Compact MacBook Terminal layout (fits 100% cleanly on 80x24 with ZERO cut-off!)
+    score_strip = Text(no_wrap=True, overflow="ellipsis")
+    score_strip.append("24h: ", style="bold cyan")
+    score_strip.append(f"You {jsp.get('merged_24h', 0)} PRs", style="bold green")
+    score_strip.append(f" ({jsp.get('median_min', '?')}m, {int(jsp.get('net_loc') or 0):+d}L) vs ")
+    score_strip.append(f"Teammate {asp.get('merged_24h', 0)} PRs", style="bold cyan")
+    score_strip.append(f" ({asp.get('median_min', '?')}m) | 50/50 Dual Builders")
+
+    top_box = Panel(
+        Group(_fuel_table(snap, compact=True), score_strip),
+        title="[bold green]4-Account Fuel & 24h Scoreboard[/]",
+        border_style="green",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+
+    # Dynamic line budget for Radar + Moves box so total lines never exceed terminal height
+    radar_rows_budget = max(5, avail_rows - 9)
+    radar_tbl = Table.grid(padding=(0, 1), expand=True)
+    radar_tbl.add_column(style="bold", no_wrap=True)
+    radar_tbl.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+
+    phase_txt = _clean(fc.get("teammate_phase") or "Unknown", 220)
+    wave_txt = _clean(fc.get("announced_roadmap") or fc.get("hot_collision_summary") or "", 220)
+    radar_tbl.add_row(Text("Teammate:", style="bold magenta"), phase_txt)
+    if radar_rows_budget >= 6 and wave_txt:
+        radar_tbl.add_row(Text("Wave:", style="bold magenta"), wave_txt)
+    radar_tbl.add_row(Text("Safe:", style="bold cyan"), "trial/studio/ & trial/tests/ (avoid ops/world4d, training, dev)")
+
+    if bus_ev:
+        b0 = bus_ev[0]
+        radar_tbl.add_row(
+            Text(f"Bus#{b0.get('id')}:", style="bold yellow"),
+            f"{b0.get('sender')}->{b0.get('recipient')}: {_clean(b0.get('body'), 220)}",
+        )
+    if chats and radar_rows_budget >= 7:
+        c0 = chats[0]
+        st = "LIVE" if c0.get("active_now") else str(c0.get("ago") or "")
+        radar_tbl.add_row(
+            Text("Chat:", style="bold cyan"),
+            f"[{st}] {c0.get('engine')}: {_clean(c0.get('user_text'), 220)}",
+        )
+
+    max_moves = max(1, min(3, radar_rows_budget - 4))
+    for idx, s in enumerate(suggestions[:max_moves], 1):
+        radar_tbl.add_row(Text(f"Move {idx}:", style="bold green"), _clean(s, 220))
+
+    bot_box = Panel(
+        radar_tbl,
+        title="[bold magenta]Teammate Radar, Bus & Top Next Moves[/] [dim](press 2-5 for deep views)[/]",
+        border_style="magenta",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+    return Group(top_box, bot_box)
+
+
+def _render_tab_factory(snap: dict[str, Any], width: int, avail_rows: int, scroll: int) -> RenderableType:
+    fs = (snap["brain"].get("factory_state") or {})
+    f_status = str(fs.get("status") or "PAUSED").upper()
+    p_reason = _clean(fs.get("pause_reason") or "none", 54)
+    b_mode = str(fs.get("builder_mode") or "auto")
+    workers = fs.get("active_workers") or {}
+    open_prs = fs.get("open_prs") or []
+    queue = snap["queue"]
+
+    info = Table.grid(padding=(0, 1), expand=True)
+    info.add_column(style="bold cyan", no_wrap=True)
+    info.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    st_style = "bold green" if f_status == "RUNNING" else "bold yellow"
+    info.add_row("State:", Text.from_markup(f"[{st_style}]{f_status}[/] (reason: {p_reason}) | Tick #{fs.get('tick_count', 0)}"))
+    info.add_row("Builders:", f"mode={b_mode} (50/50 Claude Opus + Gemini 4 Neon, active GUI cushioned)")
+    if workers:
+        w_str = ", ".join(f"{slug}({w.get('builder_engine', 'auto')} pid={w.get('pid')})" for slug, w in list(workers.items())[:4])
+        info.add_row("Workers:", f"{len(workers)}/4 active -> {w_str}")
+    else:
+        info.add_row("Workers:", f"0/4 active | Open PRs: {len(open_prs)}/4 | Queued tasks: {len(queue)}")
+    extra_info_rows = 0
+    cq = snap.get("claude_quota") if isinstance(snap.get("claude_quota"), dict) else {}
+    if isinstance(cq.get("weekly_pct"), int):
+        cw_u = cq.get("weekly_used_pct")
+        cfab = cq.get("fable_pct")
+        rst = _clean(cq.get("resets") or "", 32)
+        c_line = f"{cq['weekly_pct']}% weekly left"
+        if isinstance(cw_u, int):
+            c_line += f" ({cw_u}% used)"
+        if isinstance(cfab, int):
+            c_line += f" | Fable {cfab}% left"
+        if rst:
+            c_line += f" | Resets {rst}"
+        info.add_row("Claude /usage:", c_line)
+        extra_info_rows += 1
+    if open_prs:
+        pr_s = ", ".join(f"#{p.get('number')} {_clean(p.get('title'), 32)}" for p in open_prs[:3])
+        info.add_row("Open PRs:", pr_s)
+        extra_info_rows += 1
+    elif queue:
+        q_s = ", ".join(f"{q.get('slug')}" for q in queue[:3] if isinstance(q, dict))
+        info.add_row("Next Queue:", q_s)
+        extra_info_rows += 1
+
+    top_p = Panel(info, title="[bold cyan]24/7 SpaceX Factory & Workers[/] [dim](\\[p] Pause/Resume  \\[b] Mode)[/]", border_style="cyan", box=box.ROUNDED, padding=(0, 1))
+
+    max_rows = max(4, avail_rows - 9 - extra_info_rows)
+    metrics = snap["metrics"]
+    off = max(0, min(scroll, max(0, len(metrics) - max_rows)))
+    sliced = metrics[off : off + max_rows]
+
+    pt = Table(box=box.SIMPLE_HEAD, expand=True, show_edge=False, pad_edge=False, padding=(0, 1))
+    pt.add_column("PR", min_width=5, no_wrap=True)
+    pt.add_column("Slug", ratio=1, no_wrap=True, overflow="ellipsis")
+    pt.add_column("Engines", min_width=11, no_wrap=True, overflow="ellipsis")
+    pt.add_column("Time", justify="right", min_width=4, no_wrap=True)
+    pt.add_column("LOC", justify="right", min_width=4, no_wrap=True)
+    pt.add_column("Result", min_width=6, no_wrap=True)
+
+    for m in sliced:
+        pr_n = m.get("pr_num") or (str(m.get("pr_url") or "").rsplit("/", 1)[-1] if m.get("pr_url") else "-")
+        pr_lbl = f"#{pr_n}" if str(pr_n).isdigit() else "-"
+        b_eng = str(m.get("builder") or "?").replace(":", "/").split("/")[0]
+        v_eng = str(m.get("verifier") or "?").replace(":", "/").split("/")[0]
+        bv = f"{b_eng}->{v_eng}" if width < 110 else f"{m.get('builder', '?')} -> {m.get('verifier', '?')}"
+        el = f"{float(m.get('elapsed_s') or 0):.0f}s"
+        nloc = int(m.get("net_loc") or 0)
+        loc_t = Text(f"{nloc:+d}", style="green" if nloc <= 0 else "cyan")
+        st = str(m.get("status") or "")
+        st_lbl = "PR_OPEN" if st == "PR_OPENED" else ("FAILED" if st.startswith("FAILED") else st[:7])
+        st_t = Text(st_lbl, style="bold green" if st == "PR_OPENED" else "bold yellow")
+        pt.add_row(pr_lbl, str(m.get("slug") or ""), bv, el, loc_t, st_t)
+
+    bot_p = Panel(
+        pt,
+        title=f"[bold green]Recent Pipeline & Merged PRs[/] [dim](showing {off + 1}-{off + len(sliced)} of {len(metrics)} | Up/Down scroll)[/]",
+        border_style="green",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+    return Group(top_p, bot_p)
+
+
+def _render_tab_bus_chats(snap: dict[str, Any], width: int, avail_rows: int, scroll: int) -> RenderableType:
+    busd = snap["busd"]
+    fs = (snap["brain"].get("factory_state") or {})
+    leases = int(fs.get("leased_count") or 0)
+    bus_events = snap["bus_events"]
+    chats = (snap["brain"].get("recent_chats") or [])
+
+    half = max(6, avail_rows // 2)
+    bus_rows = max(3, half - 3)
+    off = max(0, min(scroll, max(0, len(bus_events) - bus_rows)))
+    b_slice = bus_events[off : off + bus_rows]
+
+    bt = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 1))
+    bt.add_column("ID", style="bold yellow", no_wrap=True)
+    bt.add_column("Route", style="cyan", no_wrap=True)
+    bt.add_column("Message", ratio=1, no_wrap=True, overflow="ellipsis")
+    for ev in b_slice:
+        bt.add_row(f"#{ev.get('id')}", f"{ev.get('sender')}->{ev.get('recipient')}", _clean(ev.get("body"), 240))
+    if not b_slice:
+        bt.add_row("-", "bus", "(no bus events)")
+
+    d_stat = f"SSE LIVE pid={busd.get('pid')} locks={leases}" if busd.get("running") else "SSE STOPPED"
+    bus_p = Panel(bt, title=f"[bold yellow]Teammate Walkie-Talkie[/] [dim]({d_stat} | j/k scroll)[/]", border_style="yellow", box=box.ROUNDED, padding=(0, 1))
+
+    chat_rows = max(3, avail_rows - half - 3)
+    ct = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 1))
+    ct.add_column("When", style="bold green", no_wrap=True)
+    ct.add_column("Brain", style="bold cyan", no_wrap=True)
+    ct.add_column("Prompt / Event", ratio=1, no_wrap=True, overflow="ellipsis")
+    for c in chats[: max(2, chat_rows - 1)]:
+        when = "LIVE NOW" if c.get("active_now") else str(c.get("ago") or "")
+        ct.add_row(when, str(c.get("engine") or ""), _clean(c.get("user_text"), 240))
+    for tk in snap["talk_lines"][: max(1, chat_rows - len(chats[: max(2, chat_rows - 1)]))]:
+        ct.add_row("walkie", "jatin-talk", _clean(tk, 240))
+
+    chat_p = Panel(ct, title="[bold cyan]Your Cross-Chat & Internal Agent Radar (Claude + 3 Geminis)[/]", border_style="cyan", box=box.ROUNDED, padding=(0, 1))
+    return Group(bus_p, chat_p)
+
+
+def _render_tab_teammate_plan(snap: dict[str, Any], width: int, avail_rows: int) -> RenderableType:
+    brain = snap["brain"]
+    fc = brain.get("forecast") or {}
+    notes = brain.get("notes") or []
+    suggestions = brain.get("suggestions") or []
+    xray_items = (snap["xray"].get("top_idiot_index") or [])
+
+    ft = Table.grid(padding=(0, 1), expand=True)
+    ft.add_column(style="bold magenta", no_wrap=True)
+    ft.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    ft.add_row("Teammate Phase:", _clean(fc.get("teammate_phase") or "Unknown", 240))
+    if fc.get("announced_roadmap"):
+        ft.add_row("Next Wave:", _clean(fc.get("announced_roadmap"), 240))
+    ft.add_row("Avoid Hot:", _clean(fc.get("hot_collision_summary"), 240))
+    if fc.get("contract_guardrail"):
+        ft.add_row("4K Contract:", _clean(fc.get("contract_guardrail"), 240))
+    ft.add_row("Our Strategy:", _clean(fc.get("intercept_strategy"), 240))
+    if notes:
+        ft.add_row("Pinned Law:", _clean(notes[0].get("note"), 240))
+
+    fc_p = Panel(ft, title="[bold magenta]Teammate Trajectory Forecast & Pinned Founder Laws[/]", border_style="magenta", box=box.ROUNDED, padding=(0, 1))
+
+    bot_budget = max(5, avail_rows - 10)
+    mt = Table.grid(padding=(0, 1), expand=True)
+    mt.add_column(no_wrap=True)
+    mt.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    for idx, s in enumerate(suggestions[:3], 1):
+        mt.add_row(Text(f"Move #{idx}", style="bold black on green"), _clean(s, 240))
+
+    gev = snap.get("grill_events") or []
+    g_ok = sum(1 for g in gev if str(g.get("verdict") or "").upper() in ("APPROVED", "REWRITE"))
+    g_rej = sum(1 for g in gev if str(g.get("verdict") or "").upper() == "REJECT")
+    rds = snap.get("rd_state") or {}
+    mt.add_row(
+        Text("GRILL+R&D", style="bold cyan"),
+        f"Griller: {g_ok} pass / {g_rej} blocked | 4K R&D Lab: {rds.get('approved_candidates', 0)} papers, {rds.get('total_benchmarks', 0)} benches, {rds.get('winners_count', 0)} winners",
+    )
+
+    safe_xray = [x for x in xray_items if isinstance(x, dict) and str(x.get("file") or "").startswith(("trial/studio/", "trial/tests/"))]
+    other_xray = [x for x in xray_items if isinstance(x, dict) and not str(x.get("file") or "").startswith(("trial/studio/", "trial/tests/"))]
+    ordered_xray = (safe_xray[:2] + other_xray)[: max(1, bot_budget - 4)]
+    for item in ordered_xray:
+        fpath = str(item.get("file") or "")
+        safe = fpath.startswith(("trial/studio/", "trial/tests/"))
+        badge = Text("SAFE XRAY", style="bold green") if safe else Text("BUS XRAY", style="bold yellow")
+        mt.add_row(badge, f"{fpath} (II={item.get('idiot_index')}, {item.get('loc')} LOC, {item.get('branches')} branches)")
+
+    plan_p = Panel(mt, title="[bold green]Top 3 Next Moves & SpaceX Simplification X-Ray[/]", border_style="green", box=box.ROUNDED, padding=(0, 1))
+    return Group(fc_p, plan_p)
+
+
+def _render_tab_vm_health(snap: dict[str, Any], width: int) -> RenderableType:
+    vm = snap["vm"]
+    busd = snap["busd"]
+    fs = (snap["brain"].get("factory_state") or {})
+
+    ht = Table.grid(padding=(0, 2), expand=True)
+    ht.add_column(style="bold cyan", no_wrap=True)
+    ht.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    ht.add_row("CPU Load:", _usage_bar(vm["cpu_pct"], label=f"load {vm['load1']:.2f}/{vm['load5']:.2f} ({vm['cores']} cores)"))
+    ht.add_row("Memory (RAM):", _usage_bar(vm["mem_pct"], label=f"{vm['mem_used_gb']:.1f} / {vm['mem_total_gb']:.1f} GB"))
+    ht.add_row("NVMe Disk:", _usage_bar(vm["disk_pct"], label=f"{vm['disk_used_gb']:.0f} / {vm['disk_total_gb']:.0f} GB ({vm['disk_free_gb']:.0f} GB free)"))
+    ht.add_row("Lid-Close:", Text(f"systemd Linger={vm['linger']} (MacBook lid-close never stops Cloud VM)", style="bold green" if vm["linger"] == "YES" else "bold red"))
+    ht.add_row("AWS Cloud:", Text(str(vm["aws_role"]), style="bold green" if str(vm["aws_role"]).startswith("LIVE") else "bold red"))
+
+    hw_p = Panel(ht, title="[bold cyan]Cloud VM Hardware, AWS & Lid-Close Survival (dev-vm)[/]", border_style="cyan", box=box.ROUNDED, padding=(0, 1))
+
+    dt_tbl = Table.grid(padding=(0, 2), expand=True)
+    dt_tbl.add_column(style="bold green", no_wrap=True)
+    dt_tbl.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    bus_seq = busd.get("high_water") or (busd.get("state") or {}).get("high_water") or (snap["bus_events"][0].get("id") if snap["bus_events"] else "?")
+    b_txt = f"LIVE (pid={busd.get('pid')}, seq=#{bus_seq}, 4 anti-loop locks)" if busd.get("running") else "STOPPED (press [u] to heal)"
+    dt_tbl.add_row("Bus Daemon:", Text(b_txt, style="green" if busd.get("running") else "red"))
+    f_pid = vm.get("factory_pid") or 0
+    f_txt = f"Daemon pid={f_pid} | mode={fs.get('status', 'PAUSED')} | last_tick={fs.get('last_tick_at', '?')}" if f_pid else f"Idle ({fs.get('status', 'PAUSED')})"
+    dt_tbl.add_row("PR Factory:", f_txt)
+    dt_tbl.add_row("tmux Fleet:", str(vm.get("tmux_wins") or "not running"))
+    dt_tbl.add_row("Git Worktrees:", f"{vm.get('wt_count', 1)} active worktree(s) in your-repo")
+    dt_tbl.add_row("Golden Vault:", f"~/.jatin-kit/ ({vm.get('kit_count', 0)} tools backed up | 15m VM cron + 10m Mac sync)")
+
+    dm_p = Panel(dt_tbl, title="[bold green]24/7 Daemons, tmux & Self-Healing Vault[/] [dim](press \\[u] to self-heal)[/]", border_style="green", box=box.ROUNDED, padding=(0, 1))
+    return Group(hw_p, dm_p)
+
+
+def _anim_arrow(active: bool, phase: int, length: int = 3, bidir: bool = False, style: str = "bold cyan") -> Text:
+    t = Text()
+    if bidir:
+        if not active:
+            t.append("◀" + ("═" * length) + "▶", style="dim")
+            return t
+        pos = phase % max(1, length)
+        t.append("◀", style=style)
+        for i in range(length):
+            t.append("●" if i == pos else "═", style="bold bright_white" if i == pos else style)
+        t.append("▶", style=style)
+        return t
+    if not active:
+        t.append(("─" * length) + "▷", style="dim")
+        return t
+    pos = phase % max(1, length)
+    for i in range(length):
+        t.append("●" if i == pos else "─", style="bold bright_white" if i == pos else style)
+    t.append("▶", style=style)
+    return t
+
+
+def _inspect_live_worker(slug: str, winfo: dict[str, Any]) -> dict[str, Any]:
+    """Read real-time worker stage, elapsed time, and live uncommitted git diff in <15ms."""
+    beng = str(winfo.get("builder_engine") or "auto").lower()
+    is_claude = beng == "claude"
+    builder_human = "Claude Opus/Fable" if is_claude else "Gemini 4 Neon"
+    rival_human = "Gemini 4 Neon" if is_claude else "Claude Opus"
+    pid = winfo.get("pid")
+
+    # 1. Elapsed timer
+    elapsed_s = 0
+    started = str(winfo.get("started_at") or "")
+    if started:
+        try:
+            dt_s = dt.datetime.fromisoformat(started.replace("Z", "+00:00"))
+            elapsed_s = max(0, int((dt.datetime.now(dt.timezone.utc) - dt_s).total_seconds()))
+        except ValueError:
+            elapsed_s = 0
+    elapsed_str = f"{elapsed_s // 60}m {elapsed_s % 60:02d}s" if elapsed_s >= 60 else f"{elapsed_s}s"
+
+    # 2. Live step (1..5): check .stage-<slug>.json first, then /proc/<child>/cmdline
+    step_num = 2
+    step_name = "Writing Code"
+    step_detail = f"{builder_human} editing sandbox files"
+    st_file = RUNS_DIR / f".stage-{slug}.json"
+    st_data = _read_json(st_file, {})
+    if isinstance(st_data, dict) and isinstance(st_data.get("step_num"), int):
+        step_num = max(1, min(5, int(st_data["step_num"])))
+        step_name = _clean(st_data.get("step_name") or step_name, 26)
+        step_detail = _clean(st_data.get("detail") or step_detail, 60)
+    elif isinstance(pid, int) and pid > 1 and Path(f"/proc/{pid}").is_dir():
+        child_cmds: list[str] = []
+        try:
+            for pdir in Path("/proc").iterdir():
+                if not pdir.name.isdigit():
+                    continue
+                stat_p = pdir / "stat"
+                if not stat_p.is_file():
+                    continue
+                raw_st = stat_p.read_text(encoding="utf-8", errors="ignore")
+                rparen = raw_st.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = raw_st[rparen + 2 :].split()
+                if len(fields) >= 2 and fields[1] == str(pid):
+                    cmd_b = (pdir / "cmdline").read_bytes().decode("utf-8", errors="ignore").replace("\x00", " ")
+                    child_cmds.append(cmd_b)
+        except OSError:
+            pass
+        joined = " ".join(child_cmds).lower()
+        if "jatin-grill" in joined:
+            step_num, step_name, step_detail = 1, "Grilling Idea", "Checking first principles & blocking bloat"
+        elif any(k in joined for k in ("fast_lint", "preflight_gate", "jatin-spacex-guard", "node --test", "pytest")):
+            step_num, step_name, step_detail = 3, "Running Tests", "SpaceX 1-In-1-Out & local test suite"
+        elif "--mode plan" in joined or "--permission-mode plan" in joined:
+            step_num, step_name, step_detail = 4, "Rival AI Check", f"{rival_human} hunting for hidden bugs"
+        elif "git push" in joined or "gh pr" in joined:
+            step_num, step_name, step_detail = 5, "Shipping PR", "Pushing branch & arming ~4s auto-merge"
+
+    # 3. Live uncommitted worktree diff + touched filenames vs HEAD (single <15ms git call)
+    live_diff = "reading & planning edit"
+    touched_names: list[str] = []
+    wt_dir = REPO_DIR / ".claude" / "worktrees" / slug
+    if wt_dir.is_dir():
+        try:
+            p_d = subprocess.run(
+                ["git", "diff", "--numstat", "HEAD"],
+                cwd=str(wt_dir), capture_output=True, text=True, timeout=1.0, check=False,
+            )
+            num_lines = [ln for ln in (p_d.stdout or "").splitlines() if ln.strip()]
+            if num_lines:
+                ins = dels = 0
+                for nl in num_lines:
+                    cols = nl.split("\t")
+                    if len(cols) >= 3:
+                        if cols[0].isdigit():
+                            ins += int(cols[0])
+                        if cols[1].isdigit():
+                            dels += int(cols[1])
+                        touched_names.append(Path(cols[2]).name)
+                live_diff = f"+{ins} / -{dels} lines ({ins - dels:+d} net)"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    raw_title = str(winfo.get("title") or slug)
+    why_tag = "WHY-3" if "WHY-3" in raw_title else ("WHY-2" if "WHY-2" in raw_title else "WHY-1")
+    plain_job = raw_title
+    if ":" in plain_job:
+        plain_job = plain_job.split(":", 1)[1].strip()
+    for wtag in ("WHY-1", "WHY-2", "WHY-3"):
+        plain_job = plain_job.replace(wtag, "").strip()
+    plain_job = _clean(plain_job or slug, 90)
+
+    targets = touched_names or [Path(p).name for p in (winfo.get("target_paths") or []) if str(p).strip()]
+    files_short = ", ".join(targets[:3]) if targets else "scanning trial/studio/*"
+
+    return {
+        "slug": slug,
+        "engine": beng,
+        "builder_human": builder_human,
+        "rival_human": rival_human,
+        "title": raw_title,
+        "plain_job": plain_job,
+        "why_tag": why_tag,
+        "pid": pid,
+        "elapsed": elapsed_str,
+        "step_num": step_num,
+        "step_name": step_name,
+        "step_detail": step_detail,
+        "live_diff": live_diff,
+        "files_short": files_short,
+        "targets": list(winfo.get("target_paths") or []),
+    }
+
+
+def build_live_flow_graph(snap: dict[str, Any]) -> dict[str, Any]:
+    """Build structured nodes + live data/prompt links across Jatin's entire multi-agent swarm."""
+    brain = snap["brain"]
+    ag = brain.get("active_gui") or {}
+    pg = ag.get("primary_gui") or {}
+    fs = brain.get("factory_state") or {}
+    f_status = str(fs.get("status") or "PAUSED").upper()
+    b_mode = str(fs.get("builder_mode") or "auto")
+    workers = fs.get("active_workers") or {}
+    leases = int(fs.get("leased_count") or 0)
+    sp = fs.get("speedometer_24h") or {}
+    jsp = sp.get("jatin") or {}
+    busd = snap["busd"]
+    bus_ev = snap["bus_events"]
+    chats = brain.get("recent_chats") or []
+    metrics = snap["metrics"]
+    cq = snap.get("claude_quota") if isinstance(snap.get("claude_quota"), dict) else {}
+    cw = cq.get("weekly_pct")
+    q_seo = (snap["quotas"].get("seo") or (None, None))[0]
+    q_per = (snap["quotas"].get("personal") or (None, None))[0]
+    q_spm = (snap["quotas"].get("spam365") or (None, None))[0]
+
+    gui_prof = str(pg.get("profile") or "gui")
+    gui_model = str(pg.get("model") or "Gemini 4").replace("Gemini 4 ", "").replace("Claude ", "")
+    latest_chat = chats[0] if chats else {}
+    goal_chat = next((c for c in chats if "/goal" in str(c.get("user_text") or "").lower()), None)
+    b0 = bus_ev[0] if bus_ev else {}
+    bus_id = b0.get("id") or (busd.get("state") or {}).get("high_water") or "?"
+
+    w_items = list(workers.items())
+    enriched_workers = [_inspect_live_worker(s, w) for s, w in w_items[:4]]
+    recent_open = [m for m in metrics if m.get("status") == "PR_OPENED"]
+    m0 = recent_open[0] if recent_open else (metrics[0] if metrics else {})
+    pr0_num = m0.get("pr_num") or (str(m0.get("pr_url") or "").rsplit("/", 1)[-1] if m0.get("pr_url") else "?")
+
+    links: list[dict[str, Any]] = []
+    # Link 1: You -> Task Slicer & Shared Brain
+    u_prompt = str((goal_chat or latest_chat).get("user_text") or "hi")
+    u_reply = str((goal_chat or latest_chat).get("model_text") or "Brain synced across all 4 accounts.")
+    links.append({
+        "id": "you_to_brain",
+        "from": f"YOUR CHAT ({gui_prof} GUI)",
+        "to": "TASK DIVIDER & SHARED BRAIN",
+        "kind": "YOUR GOAL / PROMPT",
+        "active": bool(pg.get("active_now") or (goal_chat and goal_chat.get("active_now"))),
+        "color": "cyan",
+        "summary": f"You are typing on {pg.get('model', 'Auto')} ({gui_prof}) | All 4 accounts share 1 live memory",
+        "payload": f"How it works: Whatever you ask here enters 1 shared SQLite brain so Claude + all 3 Geminis instantly know the plan. Latest Prompt: {_clean(u_prompt, 190)} -> Reply: {_clean(u_reply, 150)}",
+    })
+
+    # Link 2: Shared Brain <-> Teammate Fleet Bus
+    links.append({
+        "id": "brain_to_teammate",
+        "from": "SHARED BRAIN",
+        "to": f"TEAMMATE WALKIE-TALKIE (Bus #{bus_id})",
+        "kind": "<5s CO-FOUNDER SYNC",
+        "active": bool(busd.get("running")),
+        "color": "magenta",
+        "summary": f"{b0.get('sender', 'jatin')} -> {b0.get('recipient', 'coordinator')} | Skipping {leases} files locked by Teammate right now",
+        "payload": f"How it prevents crashes: Before picking any task, our machine checks Teammate's live file locks ({leases} locked now) so our bots never collide with his. Latest message: {_clean(b0.get('body') or 'SSE live.', 280)}",
+    })
+
+    # Link 3: First-Principles Griller & Quarantined 4K R&D Test-Stand
+    gev = snap.get("grill_events") or []
+    rds = snap.get("rd_state") or {}
+    g_ok = sum(1 for g in gev if str(g.get("verdict") or "").upper() in ("APPROVED", "REWRITE"))
+    g_rej = sum(1 for g in gev if str(g.get("verdict") or "").upper() == "REJECT")
+    last_g = gev[0] if gev else {}
+    lb = rds.get("last_bench") if isinstance(rds.get("last_bench"), dict) else {}
+    links.append({
+        "id": "griller_and_rd_lab",
+        "from": "IDEA GRILLER (jatin-grill)",
+        "to": "4K R&D LAB (Quarantined Sandbox)",
+        "kind": "FIRST-PRINCIPLES FILTER",
+        "active": bool(gev or rds),
+        "color": "yellow",
+        "summary": (
+            f"Griller: {g_ok} approved / {g_rej} bad ideas blocked | 4K R&D Lab: {rds.get('approved_candidates', 0)} runnable models, "
+            f"{rds.get('winners_count', 0)} verified winners"
+        ),
+        "payload": _clean(
+            "How grilling works: Rejects dumb UI clutter or vaporware BEFORE spending tokens/GPUs. "
+            + (f"Latest Grill [{last_g.get('verdict', '')} {last_g.get('score', '')}/100]: {last_g.get('title', '')} ({last_g.get('critique', '')}) | " if last_g else "")
+            + (f"Latest 4K Lab Winner `{lb.get('exp_id')}`: outside PSNR={lb.get('outside_psnr_db')} dB." if lb else "4K R&D runs isolated in ~/jatin-runs/rd-lab/."),
+            360,
+        ),
+    })
+
+    if enriched_workers:
+        for idx, ew in enumerate(enriched_workers, 1):
+            links.append({
+                "id": f"router_to_w{idx}",
+                "from": f"ACCOUNT SPLITTER (50/50 {b_mode})",
+                "to": f"LANE {idx}: {ew['builder_human']}",
+                "kind": f"STEP {ew['step_num']}/5: {ew['step_name'].upper()}",
+                "active": True,
+                "color": "green" if ew["engine"] == "agy" else "cyan",
+                "summary": f"Job: {ew['plain_job']} | Files: {ew['files_short']} | Live Diff: {ew['live_diff']}",
+                "payload": (
+                    f"How this prompt was built: Slicer locked `{ew['files_short']}`, cushioned your `{gui_prof}` GUI account, "
+                    f"and injected 4 rules (3-Rule Filter + 1-In-1-Out Delete Bloat + 4K Guards + Skip {leases} Teammate locks). "
+                    f"Right now ({ew['elapsed']}): {ew['step_detail']}."
+                ),
+            })
+            links.append({
+                "id": f"w{idx}_to_verify",
+                "from": f"LANE {idx} ({ew['builder_human']})",
+                "to": f"RIVAL CHECKER ({ew['rival_human']})",
+                "kind": "RIVAL COMPANY BUG HUNT",
+                "active": ew["step_num"] >= 3,
+                "color": "yellow",
+                "summary": f"{ew['builder_human']} never checks its own code -> {ew['rival_human']} grades `{ew['slug']}`",
+                "payload": (
+                    f"Cross-company safety: {ew['builder_human']} wrote the fix -> deterministic SpaceX 1-In-1-Out & Node/Python tests run -> "
+                    f"{ew['rival_human']} hunts for bugs or lazy band-aids before GitHub push is allowed."
+                ),
+            })
+    else:
+        links.append({
+            "id": "router_standby",
+            "from": f"ACCOUNT SPLITTER (50/50 {b_mode})",
+            "to": "4 WORKER LANES (Claude + Gemini)",
+            "kind": "READY FOR NEXT WAVE",
+            "active": f_status == "RUNNING",
+            "color": "cyan",
+            "summary": f"Factory {f_status} | Fuel: Claude {cw or '?'}%, seo {q_seo or '?'}%, personal {q_per or '?'}%, spam365 {q_spm or '?'}%",
+            "payload": f"Protects your open `{gui_prof}` GUI chat first and deals tasks 50/50 across idle Claude Max and Gemini Ultra accounts.",
+        })
+
+    # Final Link: Verifier -> GitHub Main & Live app.example.com
+    links.append({
+        "id": "verify_to_github",
+        "from": "RIVAL AI CHECKER",
+        "to": "LIVE FLEET.XYZ & GITHUB",
+        "kind": "4 CI CHECKS -> ~4s AUTO-MERGE",
+        "active": bool(enriched_workers) or f_status == "RUNNING",
+        "color": "green",
+        "summary": f"Today: {jsp.get('merged_24h', 0)} PRs shipped (median {jsp.get('median_min', '?')}m) | Latest: #{pr0_num} ({int(m0.get('net_loc') or 0):+d}L)",
+        "payload": (
+            f"Latest shipped proof: PR #{pr0_num} `{m0.get('slug', '')}` built by {m0.get('builder', '?')} -> "
+            f"checked by rival {m0.get('verifier', '?')} (PASS, net {int(m0.get('net_loc') or 0):+d} lines) -> "
+            f"safe fixes auto-merge in ~4s; UI/backend PRs hold & tag @TeammateBalbin."
+        ),
+    })
+
+    return {
+        "updated_at": snap["fetched_at"],
+        "gui_prof": gui_prof,
+        "gui_model": gui_model,
+        "user_prompt": _clean(u_prompt, 120),
+        "goal_active": bool(goal_chat),
+        "factory_status": f_status,
+        "builder_mode": b_mode,
+        "queue_count": len(snap.get("queue") or []),
+        "bus_id": bus_id,
+        "bus_live": bool(busd.get("running")),
+        "bus_route": f"{b0.get('sender', 'jatin')}->{b0.get('recipient', 'teammate')}",
+        "leases": leases,
+        "grill_ok": g_ok,
+        "grill_rej": g_rej,
+        "rd_papers": int(rds.get("approved_candidates") or 0),
+        "rd_winners": int(rds.get("winners_count") or 0),
+        "fuel": {"claude": cw, "seo": q_seo, "personal": q_per, "spam365": q_spm},
+        "workers": enriched_workers,
+        "merged_24h": jsp.get("merged_24h", 0),
+        "teammate_24h": ((sp.get("teammate") or {}).get("merged_24h", 0)),
+        "median_min": jsp.get("median_min", "?"),
+        "latest_pr": {
+            "num": pr0_num,
+            "slug": m0.get("slug", ""),
+            "net_loc": int(m0.get("net_loc") or 0),
+            "builder": str(m0.get("builder") or "?"),
+            "verifier": str(m0.get("verifier") or "?"),
+        },
+        "links": links,
+    }
+
+
+def _build_top_distributor(
+    width: int,
+    cx_source: int,
+    lane_centers: list[int],
+    active_mask: list[bool],
+    label: str,
+    tall: bool,
+    phase: int,
+) -> list[Text]:
+    """Connect bottom-center of Box 2 (`cx_source`) cleanly down into all 4 lane centers (`lane_centers`)."""
+    w = max(80, width)
+    # Row 1: Vertical stem directly under Box 2 center (`cx_source`) + routing explanation to its right
+    r1 = [" "] * w
+    sx = max(0, min(w - 1, cx_source))
+    r1[sx] = "●" if (any(active_mask) and phase % 2 == 0) else "│"
+    tag = f"  {label}"
+    for j, ch in enumerate(tag):
+        if sx + 1 + j < w:
+            r1[sx + 1 + j] = ch
+    t1 = Text("".join(r1), no_wrap=True)
+    t1.stylize("bold bright_white" if r1[sx] == "●" else "bold bright_cyan", sx, sx + 1)
+    t1.stylize("cyan", sx + 1, min(w, sx + 1 + len(tag)))
+
+    # Row 2: Horizontal manifold bar spanning lane_centers[0]..lane_centers[3] with ┴ at cx_source
+    lo, hi = min(lane_centers[0], sx), max(lane_centers[-1], sx)
+    r2 = [" "] * w
+    for x in range(lo, min(w, hi + 1)):
+        r2[x] = "─"
+    for i, cx in enumerate(lane_centers):
+        if 0 <= cx < w:
+            r2[cx] = "┌" if i == 0 else ("┐" if i == len(lane_centers) - 1 else "┬")
+    if 0 <= sx < w:
+        r2[sx] = "┼" if sx in lane_centers else ("└" if sx == lo and sx < lane_centers[0] else ("┘" if sx == hi and sx > lane_centers[-1] else "┴"))
+    t2 = Text("".join(r2), style="bold cyan", no_wrap=True)
+    if not tall:
+        return [t1, t2]
+
+    # Row 3: Vertical arrowheads aligned at EXACT column `cx` of every lane (always unmistakable ▼ tip!)
+    r3 = [" "] * w
+    spans: list[tuple[int, int, str]] = []
+    pulse = phase % 2 == 0
+    for i, cx in enumerate(lane_centers):
+        if not (0 <= cx < w):
+            continue
+        on = active_mask[i] if i < len(active_mask) else False
+        head = "▼" if on else "▽"
+        note = " task+rules" if on else " standby"
+        r3[cx] = head
+        end_x = cx + 1
+        for j, ch in enumerate(note):
+            if cx + 1 + j < w:
+                r3[cx + 1 + j] = ch
+                end_x = cx + 2 + j
+        spans.append((cx, end_x, ("bold bright_cyan" if pulse else "bold cyan") if on else "dim"))
+    t3 = Text("".join(r3), no_wrap=True)
+    for a, b, st in spans:
+        t3.stylize(st, a, b)
+    return [t1, t2, t3]
+
+
+def _build_bottom_collector(
+    width: int,
+    lane_centers: list[int],
+    cx_target: int,
+    active_mask: list[bool],
+    tall: bool,
+    phase: int,
+) -> list[Text]:
+    """Collect vertical pipes from all 4 lane centers and drop arrow DEAD-CENTER onto Box 4 (`cx_target`)."""
+    w = max(80, width)
+    tx = max(0, min(w - 1, cx_target))
+    any_on = any(active_mask)
+    base_style = "bold yellow" if any_on else "dim"
+
+    out: list[Text] = []
+    if tall:
+        # Row 1: Short vertical exit stems out of bottom-center of each of the 4 worker boxes
+        r1 = [" "] * w
+        st_spans: list[tuple[int, str]] = []
+        for i, cx in enumerate(lane_centers):
+            if 0 <= cx < w:
+                on = active_mask[i] if i < len(active_mask) else False
+                r1[cx] = ("●" if phase % 2 == 0 else "│") if on else "│"
+                st_spans.append((cx, ("bold bright_white" if r1[cx] == "●" else "bold yellow") if on else "dim"))
+        t1 = Text("".join(r1), no_wrap=True)
+        for pos, st in st_spans:
+            t1.stylize(st, pos, pos + 1)
+        out.append(t1)
+
+    # Row 2: Collector bar spanning lane_centers[0]..lane_centers[-1] with down-tap ┬ at exact `cx_target` (Box 4 center!)
+    lo, hi = min(lane_centers[0], tx), max(lane_centers[-1], tx)
+    r2 = [" "] * w
+    for x in range(lo, min(w, hi + 1)):
+        r2[x] = "─"
+    for i, cx in enumerate(lane_centers):
+        if 0 <= cx < w:
+            r2[cx] = "└" if i == 0 else ("┘" if i == len(lane_centers) - 1 else "┴")
+    if 0 <= tx < w:
+        if tx in lane_centers:
+            r2[tx] = "┼"
+        elif tx == lo:
+            r2[tx] = "┌"
+        elif tx == hi:
+            r2[tx] = "┐"
+        else:
+            r2[tx] = "┬"
+    out.append(Text("".join(r2), style=base_style, no_wrap=True))
+
+    # Row 3: Unmistakable ▼ arrowhead landing at EXACT column `cx_target` (top-center of Box 4!)
+    r3 = [" "] * w
+    r3[tx] = "▼" if any_on else "▽"
+    note = "  Code diff enters 4. Rival AI Bug Checker (builder NEVER grades its own code)"
+    for j, ch in enumerate(note):
+        if tx + 1 + j < w:
+            r3[tx + 1 + j] = ch
+    t3 = Text("".join(r3), no_wrap=True)
+    t3.stylize(("bold bright_yellow" if phase % 2 == 0 else "bold yellow") if any_on else "dim", tx, tx + 1)
+    t3.stylize("yellow" if any_on else "dim", tx + 1, min(w, tx + 1 + len(note)))
+    out.append(t3)
+    return out
+
+
+def _render_worker_glass_box(idx: int, ew: dict[str, Any] | None, col_w: int, tall: bool, phase: int) -> Panel:
+    """Render one see-through Worker Lane box with clean breathing room and crystal-clear stage bar."""
+    inner_w = max(20, col_w - 4)
+    if ew is None:
+        lines: list[Text] = []
+        t0 = Text(no_wrap=True, overflow="ellipsis")
+        t0.append(" STANDBY ", style="bold white on bright_black")
+        t0.append("  0 token burn", style="dim")
+        lines.append(t0)
+        lines.append(Text("Waiting for next non-colliding task.", style="dim", no_wrap=True, overflow="ellipsis"))
+        if tall:
+            lines.append(Text("", no_wrap=True))
+            lines.append(Text("Files : none locked", style="dim", no_wrap=True, overflow="ellipsis"))
+            lines.append(Text("Edits : 0 lines touched", style="dim", no_wrap=True, overflow="ellipsis"))
+        lines.append(Text("Stage : Idle slot ready", style="dim", no_wrap=True, overflow="ellipsis"))
+        lines.append(Text("○Grill ─▶ ○Code ─▶ ○Test ─▶ ○Rival", style="dim", no_wrap=True, overflow="ellipsis"))
+        if tall:
+            lines.append(Text("Check : Rival AI assigned on start", style="dim", no_wrap=True, overflow="ellipsis"))
+        return Panel(
+            Group(*lines),
+            title=f"[dim]LANE {idx}: OPEN SLOT[/]",
+            border_style="bright_black",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
+    is_c = ew["engine"] == "claude"
+    b_col = "cyan" if is_c else "green"
+    dot = "●" if (phase % 2 == 0) else "◉"
+
+    lines = []
+    # Line 1: Who is building + live elapsed clock
+    h1 = Text(no_wrap=True, overflow="ellipsis")
+    h1.append(f" {dot} {ew['builder_human'].upper()} ", style=f"bold black on {b_col}")
+    h1.append(f"  {ew['elapsed']}", style=f"bold {b_col}")
+    lines.append(h1)
+
+    # Line 2 (& 3 on tall): Plain-English divided task slice
+    wrapped_job = textwrap.wrap(ew["plain_job"], width=inner_w) or [ew["plain_job"]]
+    lines.append(Text(wrapped_job[0], style="bold white", no_wrap=True, overflow="ellipsis"))
+    if tall:
+        l2_txt = wrapped_job[1] if len(wrapped_job) > 1 else f"Goal: {ew['why_tag']} (ship to app.example.com)"
+        lines.append(Text(l2_txt, style="white" if len(wrapped_job) > 1 else "dim", no_wrap=True, overflow="ellipsis"))
+
+    # Files locked + Live code diff
+    f_ln = Text(no_wrap=True, overflow="ellipsis")
+    f_ln.append("Files: ", style="bold cyan")
+    f_ln.append(ew["files_short"], style="white")
+    lines.append(f_ln)
+
+    if tall:
+        d_ln = Text(no_wrap=True, overflow="ellipsis")
+        d_ln.append("Edits: ", style="bold green")
+        d_ln.append(ew["live_diff"], style="green" if "lines" in ew["live_diff"] else "dim")
+        lines.append(d_ln)
+
+    # Active real-time step highlight
+    st_num = int(ew["step_num"])
+    s_ln = Text(no_wrap=True, overflow="ellipsis")
+    s_ln.append("Stage: ", style="bold yellow")
+    s_ln.append(f" {st_num}/5 {ew['step_name'].upper()} ", style="bold black on yellow" if st_num >= 3 else f"bold black on {b_col}")
+    lines.append(s_ln)
+
+    # 5-Step visual mini-bar with clean arrows between stages
+    p_ln = Text(no_wrap=True, overflow="ellipsis")
+    steps_short = [(1, "Grill"), (2, "Code"), (3, "Test"), (4, "Rival"), (5, "Ship")]
+    sep = "─▶" if col_w >= 40 else "›"
+    for sn, sl in steps_short:
+        if sn > 1:
+            p_ln.append(sep, style="dim")
+        if sn < st_num:
+            p_ln.append(f"✓{sl}", style="green")
+        elif sn == st_num:
+            p_ln.append(f"●{sl}", style="bold bright_yellow")
+        else:
+            p_ln.append(f"○{sl}", style="dim")
+    lines.append(p_ln)
+
+    if tall:
+        v_ln = Text(no_wrap=True, overflow="ellipsis")
+        v_ln.append("Check: ", style="bold yellow")
+        v_ln.append(f"{ew['rival_human']} grades next", style="yellow")
+        lines.append(v_ln)
+
+    return Panel(
+        Group(*lines),
+        title=f"[bold {b_col}]LANE {idx}: LIVE WORKER[/]",
+        border_style=b_col,
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+
+
+def _render_tab_flow_map(snap: dict[str, Any], width: int, avail_rows: int, scroll: int) -> RenderableType:
+    g = build_live_flow_graph(snap)
+    links = g["links"]
+    sel_idx = scroll % max(1, len(links))
+    sel = links[sel_idx]
+    phase = int(time.time() * 2.5)
+    workers = g["workers"]
+    f = g["fuel"]
+    lp = g["latest_pr"]
+
+    def _mline(markup: str) -> Text:
+        t = Text.from_markup(markup)
+        t.no_wrap = True
+        t.overflow = "ellipsis"
+        return t
+
+    # FULL-SCREEN TRANSPARENT GLASS-BOX MACHINERY (>=118 cols, fills 130x38 and 180x47+ completely!)
+    if width >= 118 and avail_rows >= 25:
+        tall = avail_rows >= 34
+
+        # --- BAND 1: TOP 3 GLASS BOXES (INPUTS -> TASK DIVIDER & GRILLER <-> TEAMMATE BRIDGE & 4K R&D) ---
+        b1_lines = [
+            _mline(f"[bold bright_cyan]Open App:[/] MacBook GUI ([bold]{g['gui_prof']}[/] · {g['gui_model']})"),
+            Text("All 4 AI accounts share 1 live memory.", style="white", no_wrap=True, overflow="ellipsis"),
+            Text(f"You said: \"{g['user_prompt']}\"", style="cyan", no_wrap=True, overflow="ellipsis"),
+        ]
+        if tall:
+            b1_lines.append(Text("Type in ANY chat -> whole machine knows.", style="dim", no_wrap=True, overflow="ellipsis"))
+        box_you = Panel(
+            Group(*b1_lines),
+            title="[bold cyan]1. YOUR CHAT / GOAL[/]",
+            border_style="cyan",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
+        b2_lines = [
+            Text("Splits big work into 1-bug tasks on DIFFERENT files (0 crashes).", style="bold white", no_wrap=True, overflow="ellipsis"),
+            Text("Grills out dumb ideas, then injects SpaceX + 4K rules into prompt.", style="cyan", no_wrap=True, overflow="ellipsis"),
+            _mline(
+                f"[bold yellow]Griller:[/] {g['grill_ok']} approved / {g['grill_rej']} bad blocked | "
+                f"[bold green]Queue:[/] {g['queue_count']} waiting"
+            ),
+        ]
+        if tall:
+            b2_lines.append(Text("Prompt Recipe = Goal + Locked Files + Delete Bloat + 4K Guards", style="dim", no_wrap=True, overflow="ellipsis"))
+        box_slicer = Panel(
+            Group(*b2_lines),
+            title="[bold bright_blue]2. TASK DIVIDER & IDEA GRILLER (How Prompts Split)[/]",
+            border_style="bright_blue",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
+        b3_lines = [
+            _mline(f"[bold magenta]Teammate Bus #{g['bus_id']}:[/] <5s sync ({g['bus_route']})"),
+            _mline(f"[bold yellow]Collision Shield:[/] Avoiding [bold]{g['leases']}[/] Teammate-locked files"),
+            _mline(f"[bold green]4K R&D Lab:[/] {g['rd_papers']} runnable papers · {g['rd_winners']} winners"),
+        ]
+        if tall:
+            b3_lines.append(Text("R&D tests new models in quarantine (0 product risk).", style="dim", no_wrap=True, overflow="ellipsis"))
+        box_teammate = Panel(
+            Group(*b3_lines),
+            title="[bold magenta]TEAMMATE BRIDGE & 4K R&D LAB[/]",
+            border_style="magenta",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
+        # Exact fixed-column geometry so every pipe, corner, and arrowhead lands dead-center!
+        top_gap = 12 if width >= 150 else 8
+        rem_top = max(90, width - 2 * top_gap)
+        w_you = (rem_top * 3) // 10
+        w_alv = w_you
+        w_slicer = rem_top - w_you - w_alv
+        cx_slicer = w_you + top_gap + (w_slicer // 2)
+
+        top_pad = "\n" if tall else ""
+        if top_gap >= 12:
+            w_left = Text.from_markup(
+                f"{top_pad}[dim]prompt[/]\n[bold cyan]  {'─●───▶' if phase % 2 == 0 else '───●─▶'}  [/]"
+            )
+            w_right = Text.from_markup(
+                f"{top_pad}[dim]<5s sync[/]\n[bold magenta]  {'◀●═══▶' if phase % 2 == 0 else '◀══●═▶'}  [/]"
+            )
+        else:
+            w_left = Text.from_markup(f"\n[bold cyan] {'─●─▶' if phase % 2 == 0 else '──●▶'} [/]")
+            w_right = Text.from_markup(f"\n[bold magenta] {'◀●═▶' if phase % 2 == 0 else '◀═●▶'} [/]")
+
+        top_band = Table.grid(expand=False, padding=(0, 0))
+        top_band.add_column(width=w_you)
+        top_band.add_column(width=top_gap, justify="center")
+        top_band.add_column(width=w_slicer)
+        top_band.add_column(width=top_gap, justify="center")
+        top_band.add_column(width=w_alv)
+        top_band.add_row(box_you, w_left, box_slicer, w_right, box_teammate)
+
+        # Compute exact widths & center columns of the 4 parallel worker lanes (with 2-char air gaps between boxes!)
+        lane_gap = 2
+        rem_lanes = max(80, width - 3 * lane_gap)
+        base_lw = rem_lanes // 4
+        extra_lw = rem_lanes % 4
+        lane_widths = [base_lw + (1 if i < extra_lw else 0) for i in range(4)]
+        lane_centers: list[int] = []
+        cursor_x = 0
+        for i, lw in enumerate(lane_widths):
+            lane_centers.append(cursor_x + (lw // 2))
+            cursor_x += lw + lane_gap
+
+        # --- BAND 2: EXACT VERTICAL STEM FROM BOX 2 CENTER -> 4-LANE MANIFOLD ---
+        active_mask = [i < len(workers) for i in range(4)]
+        dist_lbl = (
+            f"50/50 Fuel Splitter: protects [{g['gui_prof']}] GUI -> Claude {f['claude'] or '?'}% "
+            f"· seo {f['seo'] or '?'}% · personal {f['personal'] or '?'}%"
+        )
+        band_pipes_top = Group(
+            *_build_top_distributor(
+                width=width,
+                cx_source=cx_slicer,
+                lane_centers=lane_centers,
+                active_mask=active_mask,
+                label=dist_lbl,
+                tall=tall,
+                phase=phase,
+            )
+        )
+
+        # --- BAND 3: ALL 4 PARALLEL SEE-THROUGH WORKER LANES (explicit 2-col breathing room between cards!) ---
+        lanes_grid = Table.grid(expand=False, padding=(0, 0))
+        lane_row_cells: list[RenderableType] = []
+        for i, lw in enumerate(lane_widths):
+            if i > 0:
+                lanes_grid.add_column(width=lane_gap)
+                lane_row_cells.append(Text("  "))
+            lanes_grid.add_column(width=lw)
+            lane_row_cells.append(
+                _render_worker_glass_box(i + 1, workers[i] if i < len(workers) else None, col_w=lw, tall=tall, phase=phase + i)
+            )
+        lanes_grid.add_row(*lane_row_cells)
+
+        # Exact geometry for Band 5 (Box 4 Rival Checker -> Box 5 Live Ship) so Collector lands DEAD-CENTER on Box 4!
+        ship_gap = 14 if width >= 150 else 8
+        w_verify = max(40, (width - ship_gap) // 2)
+        w_ship = max(40, width - ship_gap - w_verify)
+        cx_verify = w_verify // 2
+
+        # --- BAND 4: CONVERGING COLLECTOR PIPE LANDING DEAD-CENTER ON BOX 4 (`cx_verify`) ---
+        band_pipes_bot = Group(
+            *_build_bottom_collector(
+                width=width,
+                lane_centers=lane_centers,
+                cx_target=cx_verify,
+                active_mask=active_mask,
+                tall=tall,
+                phase=phase,
+            )
+        )
+
+        # --- BAND 5: RIVAL COMPANY BUG HUNTER ────●────▶ GITHUB & LIVE FLEET.XYZ ---
+        v_lines = [
+            Text("Claude wrote it -> Gemini checks it. Gemini wrote it -> Claude checks it.", style="bold white", no_wrap=True, overflow="ellipsis"),
+            Text("Blocks push if there is 1 bug, any lazy try/catch band-aid, or code bloat.", style="yellow", no_wrap=True, overflow="ellipsis"),
+            _mline(
+                f"[bold green]Latest Check:[/] #{lp['num']} ({lp['builder'].split('/')[0]} -> {lp['verifier'].split('/')[0]}) = [bold green]PASS[/] ({lp['net_loc']:+d} lines)"
+            ),
+        ]
+        box_verify = Panel(
+            Group(*v_lines),
+            title="[bold yellow]4. RIVAL AI BUG CHECKER & 1-IN-1-OUT GATE[/]",
+            border_style="yellow",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
+        s_lines = [
+            Text("Safe Studio fixes arm GitHub Auto-Merge (~4s squash after 4 CI checks).", style="bold white", no_wrap=True, overflow="ellipsis"),
+            Text("Shared backend or visible UI changes HOLD merge & tag @TeammateBalbin.", style="green", no_wrap=True, overflow="ellipsis"),
+            _mline(
+                f"[bold bright_green]24h Shipped:[/] You [bold]{g['merged_24h']} PRs[/] ({g['median_min']}m median) vs Teammate {g['teammate_24h']} PRs"
+            ),
+        ]
+        box_ship = Panel(
+            Group(*s_lines),
+            title="[bold green]5. LIVE GITHUB & FLEET.XYZ SHIPPING[/]",
+            border_style="green",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
+        ship_grid = Table.grid(expand=False, padding=(0, 0))
+        ship_grid.add_column(width=w_verify)
+        ship_grid.add_column(width=ship_gap, justify="center")
+        ship_grid.add_column(width=w_ship)
+        if ship_gap >= 14:
+            ship_arrow = Text.from_markup(
+                f"\n[dim]0 bugs[/]\n[bold green]  {'──●────▶' if phase % 2 == 0 else '─────●─▶'}  [/]"
+            )
+        else:
+            ship_arrow = Text.from_markup(f"\n[bold green] {'═●═▶' if phase % 2 == 0 else '══●▶'} [/]")
+        ship_grid.add_row(box_verify, ship_arrow, box_ship)
+
+        # --- BAND 6: FULL-WIDTH INTERACTIVE WIRE & PROMPT X-RAY DRAWER (with 1-row breathing spacer on tall!) ---
+        spacer_rows = 1 if avail_rows >= 38 else 0
+        used_rows = (6 + 3 + 10 + 3 + 5 + spacer_rows) if tall else (5 + 2 + 7 + 2 + 5)
+        drawer_inner = max(3, avail_rows - used_rows - 2)
+
+        wire_list = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 1))
+        wire_list.add_column("Sel", width=2, no_wrap=True)
+        wire_list.add_column("St", width=4, no_wrap=True)
+        wire_list.add_column("Wire", ratio=1, no_wrap=True, overflow="ellipsis")
+
+        start_w = max(0, min(sel_idx - (drawer_inner // 2), max(0, len(links) - drawer_inner)))
+        for i in range(start_w, min(len(links), start_w + drawer_inner)):
+            lk = links[i]
+            mk = Text("▶", style="bold bright_yellow") if i == sel_idx else Text(" ", style="dim")
+            st = Text("LIVE", style=f"bold {lk['color']}") if lk["active"] else Text("IDLE", style="dim")
+            nm = Text(f"{i + 1}. {lk['from']} -> {lk['to']}", style="bold white" if i == sel_idx else "")
+            wire_list.add_row(mk, st, nm)
+
+        right_w = max(50, int(width * 0.60) - 8)
+        pay_wrapped = textwrap.wrap(sel["payload"], width=right_w) or [sel["payload"]]
+        detail_lines: list[RenderableType] = [
+            _mline(
+                f"[bold cyan]{sel['from']}[/] [dim]──({sel['kind']})──▶[/] [bold green]{sel['to']}[/]  ([bold green]LIVE FLOW[/])"
+                if sel["active"]
+                else f"[bold cyan]{sel['from']}[/] [dim]──({sel['kind']})──▶[/] [bold]{sel['to']}[/]  ([dim]STANDBY[/])"
+            ),
+            Text(f"In Plain Words: {sel['summary']}", style="bold yellow", no_wrap=True, overflow="ellipsis"),
+        ]
+        rem = max(1, drawer_inner - 2)
+        for pln in pay_wrapped[:rem]:
+            detail_lines.append(Text(pln, style="white", no_wrap=True, overflow="ellipsis"))
+
+        xray_split = Table.grid(expand=True, padding=(0, 2))
+        xray_split.add_column(ratio=2)
+        xray_split.add_column(ratio=3)
+        xray_split.add_row(wire_list, Group(*detail_lines))
+
+        drawer_panel = Panel(
+            xray_split,
+            title=(
+                f"[bold yellow]Live Agent Mind-Map: WIRE & PROMPT X-RAY ({sel_idx + 1}/{len(links)})[/] "
+                "[dim](Scroll, click, or Up/Down to inspect any wire · Web: jatin-map on localhost:8799)[/]"
+            ),
+            border_style="yellow",
+            box=box.ROUNDED,
+            padding=(0, 1),
+        )
+
+        if spacer_rows:
+            return Group(top_band, band_pipes_top, lanes_grid, band_pipes_bot, ship_grid, Text(""), drawer_panel)
+        return Group(top_band, band_pipes_top, lanes_grid, band_pipes_bot, ship_grid, drawer_panel)
+
+    # COMPACT 80x24 SCHEMATIC (fits 100% cleanly inside 80x24 small SSH window!)
+    w1 = workers[0] if len(workers) >= 1 else None
+    w2 = workers[1] if len(workers) >= 2 else None
+    extra_w = max(0, len(workers) - 2)
+
+    def _lane_labels(w: dict[str, Any] | None, fallback_eng: str) -> tuple[str, str, str, bool]:
+        if w is None:
+            b_name = "CLAUDE BUILD" if fallback_eng == "claude" else "GEMINI BUILD"
+            v_name = "GEMINI CHECK" if fallback_eng == "claude" else "CLAUDE CHECK"
+            return b_name, v_name, "slot idle", False
+        eng = w["engine"].lower()
+        b_name = "CLAUDE BUILD" if eng == "claude" else "GEMINI BUILD"
+        v_name = "GEMINI CHECK" if eng == "claude" else "CLAUDE CHECK"
+        return b_name, v_name, _clean(f"{w['step_num']}/5 {w['slug']}", 18), True
+
+    b1_lbl, v1_lbl, s1_sub, a1 = _lane_labels(w1, "claude")
+    b2_lbl, v2_lbl, s2_sub, a2 = _lane_labels(w2, "agy")
+
+    diag: list[Text] = []
+    r1 = Text(no_wrap=True, overflow="ellipsis")
+    r1.append(f"[1.YOU:{g['gui_prof']}]", style="bold black on bright_cyan")
+    r1.append(" ")
+    r1.append_text(_anim_arrow(True, phase, 2, style="bold cyan"))
+    r1.append(" ")
+    r1.append("[2.TASK DIVIDER]", style="bold white on blue")
+    r1.append(" ")
+    r1.append_text(_anim_arrow(g["bus_live"], phase, 2, bidir=True, style="bold magenta"))
+    r1.append(" ")
+    r1.append(f"[TEAMMATE #{g['bus_id']}·{g['leases']}lk]", style="bold white on magenta")
+    diag.append(r1)
+
+    r2 = Text(no_wrap=True, overflow="ellipsis")
+    r2.append(" Splits bugs · Grills bloat │ ", style="dim")
+    r2.append(f"50/50 Fuel: Claude {f['claude'] or '?'}% · seo {f['seo'] or '?'}% · per {f['personal'] or '?'}%", style="cyan")
+    diag.append(r2)
+
+    r3 = Text(no_wrap=True, overflow="ellipsis")
+    r3.append("        ┌───────────────────┴────────────────────┐", style="cyan")
+    if extra_w:
+        r3.append(f" (+{extra_w} more lanes)", style="bold green")
+    diag.append(r3)
+
+    r4 = Text(no_wrap=True, overflow="ellipsis")
+    r4.append("        ▼ prompt+rules                           ▼ prompt+rules", style="bold cyan")
+    diag.append(r4)
+
+    r5 = Text(no_wrap=True, overflow="ellipsis")
+    r5.append(f"[{b1_lbl}]", style="bold black on cyan" if a1 else "dim")
+    r5.append(" ")
+    r5.append_text(_anim_arrow(a1, phase, 2, style="bold yellow"))
+    r5.append(" ")
+    r5.append(f"[{v1_lbl}]", style="bold black on yellow" if a1 else "dim")
+    r5.append("   ")
+    r5.append(f"[{b2_lbl}]", style="bold black on green" if a2 else "dim")
+    r5.append(" ")
+    r5.append_text(_anim_arrow(a2, phase + 1, 2, style="bold yellow"))
+    r5.append(" ")
+    r5.append(f"[{v2_lbl}]", style="bold black on yellow" if a2 else "dim")
+    diag.append(r5)
+
+    r6 = Text(no_wrap=True, overflow="ellipsis")
+    r6.append(f" {s1_sub:<18s} rival checks bugs   ", style="cyan" if a1 else "dim")
+    r6.append(f"{s2_sub:<18s} rival checks bugs", style="green" if a2 else "dim")
+    diag.append(r6)
+
+    r7 = Text(no_wrap=True, overflow="ellipsis")
+    r7.append("        └───────────────────┬────────────────────┘", style="green" if (a1 or a2) else "dim")
+    diag.append(r7)
+
+    r8 = Text(no_wrap=True, overflow="ellipsis")
+    r8.append("                            ▼ 0 bugs -> ~4s Auto-Merge to app.example.com", style="bold green")
+    diag.append(r8)
+
+    r9 = Text(no_wrap=True, overflow="ellipsis")
+    r9.append("          ", style="dim")
+    r9.append(
+        f"[5. LIVE FLEET.XYZ: {g['merged_24h']} PRs today ({g['median_min']}m) · Latest #{lp['num']} {lp['net_loc']:+d}L]",
+        style="bold black on green",
+    )
+    diag.append(r9)
+
+    map_panel = Panel(
+        Group(*diag),
+        title="[bold cyan]Live Agent Mind-Map[/] [dim](maximize window for full 4-lane glass machine)[/]",
+        border_style="cyan",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+
+    insp_c = Table.grid(padding=(0, 1), expand=True)
+    insp_c.add_column(style="bold yellow", no_wrap=True)
+    insp_c.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+    insp_c.add_row("Wire:", Text(f"{sel['from']} ──({sel['kind']})──▶ {sel['to']}", style=f"bold {sel['color']}"))
+    insp_c.add_row("Easy:", sel["summary"])
+    p_txt = sel["payload"]
+    c_lim = max(48, width - 12)
+    wrapped = textwrap.wrap(p_txt, width=c_lim) or [p_txt]
+    insp_c.add_row("Live:", wrapped[0])
+    insp_c.add_row("More:", wrapped[1] if len(wrapped) > 1 else "(scroll or Up/Down for next wire)")
+    insp_c.add_row("Full:", "Stretch terminal wide or open http://localhost:8799 (jatin-map)")
+
+    insp_box = Panel(
+        insp_c,
+        title=f"[bold yellow]Wire X-Ray ({sel_idx + 1}/{len(links)})[/] [dim](scroll or Up/Down)[/]",
+        border_style="yellow",
+        box=box.ROUNDED,
+        padding=(0, 1),
+    )
+    return Group(map_panel, insp_box)
+
+
+def build_dashboard(
+    snap: dict[str, Any] | None = None,
+    *,
+    active_tab: int = 1,
+    scroll: int = 0,
+    width: int = 100,
+    height: int = 30,
+    toast: str = "",
+    toast_style: str = "bold black on green",
+) -> RenderableType:
+    data = snap if snap is not None else fetch_snapshot()
+    avail_rows = max(12, height - 6)
+    header = _build_header(data, active_tab, width)
+    footer = _build_footer(data, toast, toast_style)
+
+    if active_tab == 2:
+        body = _render_tab_factory(data, width, avail_rows, scroll)
+    elif active_tab == 3:
+        body = _render_tab_bus_chats(data, width, avail_rows, scroll)
+    elif active_tab == 4:
+        body = _render_tab_teammate_plan(data, width, avail_rows)
+    elif active_tab == 5:
+        body = _render_tab_vm_health(data, width)
+    elif active_tab == 6:
+        body = _render_tab_flow_map(data, width, avail_rows, scroll)
+    else:
+        body = _render_tab_overview(data, width, avail_rows)
+
+    return Group(header, body, footer)
+
+
+def parse_sgr_mouse_token(sgr_payload: str, active_tab: int = 1) -> str:
+    """Translate an SGR xterm mouse sequence body (`btn;col;rowM`) into a Cockpit key token."""
+    if not sgr_payload or not sgr_payload.endswith("M"):
+        return ""
+    parts = sgr_payload[:-1].split(";")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return ""
+    btn, col, row = int(parts[0]), int(parts[1]), int(parts[2])
+    if btn == 64:
+        return "UP"
+    if btn == 65:
+        return "DOWN"
+    if btn == 0:
+        # Row 4 inside header panel is the clickable Tab strip:
+        # " 1:Home " (3..10) " 2:PRs " (12..18) " 3:Bus " (20..26) " 4:Plan " (28..35) " 5:VM " (37..42) " 6:Map " (44..51)
+        if row == 4:
+            for tab_id, c_lo, c_hi in ((1, 3, 10), (2, 12, 18), (3, 20, 26), (4, 28, 35), (5, 37, 42), (6, 44, 52)):
+                if c_lo <= col <= c_hi:
+                    return str(tab_id)
+        elif active_tab == 6 and row >= 6:
+            return "DOWN"
+    return ""
+
+
+def _read_key_nonblocking(fd: int, timeout: float = 0.25, active_tab: int = 1) -> str:
+    rlist, _, _ = select.select([fd], [], [], timeout)
+    if not rlist:
+        return ""
+    try:
+        ch = os.read(fd, 1).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+    if ch == "\x1b":
+        r2, _, _ = select.select([fd], [], [], 0.03)
+        if r2:
+            try:
+                seq = os.read(fd, 2).decode("utf-8", errors="ignore")
+            except OSError:
+                seq = ""
+            if seq == "[<":
+                buf: list[str] = []
+                for _ in range(24):
+                    rm, _, _ = select.select([fd], [], [], 0.02)
+                    if not rm:
+                        break
+                    try:
+                        b = os.read(fd, 1).decode("utf-8", errors="ignore")
+                    except OSError:
+                        break
+                    if not b:
+                        break
+                    buf.append(b)
+                    if b in ("M", "m"):
+                        break
+                return parse_sgr_mouse_token("".join(buf), active_tab=active_tab)
+            if seq == "[A":
+                return "UP"
+            if seq == "[B":
+                return "DOWN"
+            if seq == "[C":
+                return "RIGHT"
+            if seq == "[D":
+                return "LEFT"
+            if seq == "[Z":
+                return "SHIFT_TAB"
+        return "ESC"
+    return ch
+
+
+def _run_action_async(store: TelemetryStore, action: str) -> None:
+    def _worker() -> None:
+        if action == "toggle_pause":
+            snap, _, _ = store.get()
+            st = str((snap["brain"].get("factory_state") or {}).get("status") or "PAUSED").upper()
+            if st == "RUNNING":
+                store.set_toast("Pausing factory onto standby...", "bold black on yellow")
+                subprocess.run([sys.executable, str(BIN_DIR / "jatin-factory"), "pause", "--reason", "cockpit_hotkey"], capture_output=True, timeout=12.0, check=False)
+                store.set_toast("Factory PAUSED on standby (0 token burn)", "bold black on yellow")
+            else:
+                store.set_toast("Resuming 50/50 dual-builder factory...", "bold black on cyan")
+                subprocess.run([sys.executable, str(BIN_DIR / "jatin-factory"), "resume"], capture_output=True, timeout=15.0, check=False)
+                store.set_toast("Factory RUNNING (50/50 Claude + Gemini builders)", "bold black on green")
+        elif action == "cycle_builder":
+            snap, _, _ = store.get()
+            cur = str((snap["brain"].get("factory_state") or {}).get("builder_mode") or "auto").lower()
+            order = ["auto", "claude", "agy"]
+            nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "auto"
+            subprocess.run([sys.executable, str(BIN_DIR / "jatin-factory"), "set-builder", nxt], capture_output=True, timeout=8.0, check=False)
+            desc = "auto (50/50 Claude + Gemini)" if nxt == "auto" else nxt
+            store.set_toast(f"Builder mode -> {desc}", "bold black on green")
+        elif action == "self_heal":
+            store.set_toast("Running jatin-up self-heal & doctor...", "bold white on blue", duration=15.0)
+            subprocess.run([sys.executable, str(BIN_DIR / "jatin-up"), "--quiet"], capture_output=True, timeout=35.0, check=False)
+            p_doc = subprocess.run([sys.executable, str(BIN_DIR / "jatin-brain"), "doctor"], capture_output=True, text=True, timeout=10.0, check=False)
+            ok = p_doc.returncode == 0
+            store.set_toast(
+                "Self-heal OK: all 4 accounts, vault & brain verified!" if ok else "Self-heal ran (check Tab 5 health)",
+                "bold black on green" if ok else "bold black on yellow",
+            )
+        elif action == "refresh_usage":
+            store.set_toast("Probing live Claude /usage & syncing fuel...", "bold black on cyan", duration=12.0)
+            subprocess.run([sys.executable, str(BIN_DIR / "jatin-dispatch"), "--refresh-usage"], capture_output=True, timeout=15.0, check=False)
+            store.set_toast("Live Claude /usage & Gemini fuel synced!", "bold black on green", duration=4.0)
+        store.trigger_refresh()
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Jatin Interactive Live Cockpit TUI.")
+    ap.add_argument("--once", action="store_true", help="Render once and exit.")
+    ap.add_argument("--tab", type=int, default=1, choices=[1, 2, 3, 4, 5, 6], help="Initial tab (1-6).")
+    args = ap.parse_args(argv)
+
+    console = Console()
+    if args.once or not sys.stdout.isatty() or not sys.stdin.isatty():
+        snap = fetch_snapshot()
+        w, h = console.size
+        console.print(build_dashboard(snap, active_tab=args.tab, width=w, height=h))
+        return 0
+
+    self_path = Path(__file__).resolve()
+    try:
+        start_mtime = self_path.stat().st_mtime
+    except OSError:
+        start_mtime = 0.0
+
+    store = TelemetryStore()
+    t_bg = threading.Thread(target=store.loop, daemon=True)
+    t_bg.start()
+
+    active_tab = args.tab
+    scroll = 0
+    fd = sys.stdin.fileno()
+    old_tty = termios.tcgetattr(fd)
+    need_reexec = False
+
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+        sys.stdout.flush()
+        w, h = console.size
+        snap, toast, t_style = store.get()
+        with Live(
+            build_dashboard(snap, active_tab=active_tab, scroll=scroll, width=w, height=h, toast=toast, toast_style=t_style),
+            console=console,
+            auto_refresh=False,
+            screen=True,
+        ) as live:
+            while True:
+                if start_mtime:
+                    try:
+                        if self_path.stat().st_mtime > start_mtime + 0.01:
+                            need_reexec = True
+                            break
+                    except OSError:
+                        pass
+
+                key = _read_key_nonblocking(fd, timeout=0.35, active_tab=active_tab)
+                if key in ("q", "Q", "\x03"):
+                    break
+                if key in ("1", "2", "3", "4", "5", "6"):
+                    active_tab = int(key)
+                    scroll = 0
+                elif key in ("m", "M"):
+                    active_tab = 6
+                    scroll = 0
+                elif key in ("\t", "RIGHT", "l", "L"):
+                    active_tab = (active_tab % 6) + 1
+                    scroll = 0
+                elif key in ("SHIFT_TAB", "LEFT"):
+                    active_tab = 6 if active_tab == 1 else (active_tab - 1)
+                    scroll = 0
+                elif key in ("DOWN", "j", "J"):
+                    scroll += 1
+                elif key in ("UP", "k", "K"):
+                    scroll = max(0, scroll - 1)
+                elif key in ("p", "P"):
+                    _run_action_async(store, "toggle_pause")
+                elif key in ("b", "B"):
+                    _run_action_async(store, "cycle_builder")
+                elif key in ("u", "U"):
+                    _run_action_async(store, "self_heal")
+                elif key in ("r", "R"):
+                    _run_action_async(store, "refresh_usage")
+
+                w, h = console.size
+                snap, toast, t_style = store.get()
+                live.update(
+                    build_dashboard(snap, active_tab=active_tab, scroll=scroll, width=w, height=h, toast=toast, toast_style=t_style),
+                    refresh=True,
+                )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.stop()
+        try:
+            sys.stdout.write("\x1b[?1000l\x1b[?1006l")
+            sys.stdout.flush()
+        except OSError:
+            pass
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+        except termios.error:
+            pass
+
+    if need_reexec:
+        os.execv(sys.executable, [sys.executable, str(self_path), *(argv if argv is not None else sys.argv[1:])])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
